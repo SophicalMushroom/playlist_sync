@@ -6,7 +6,7 @@ CLI tool that keeps a local MP3 master library in sync with a YouTube playlistâ€
 
 ## Common Everyday Workflows
 
-Once your library is initialized or migrated and the project environment is activated, you can run `playlist-sync` from **any directory** (it remembers your default library, or accepts `--library <PATH>` / `PLAYLIST_SYNC_LIBRARY`). See [Installation](#installation-with-uv) for setup.
+Once your library is initialized or migrated and the project environment is activated, you can run `playlist-sync` from **any directory**. Library selection order is `--library <PATH>`, `PLAYLIST_SYNC_LIBRARY`, a library in the current directory, then the saved default library path in the app's `config.json`. See [Installation](#installation-with-uv) for setup.
 
 ### 1. Sync new YouTube songs & local Explorer drops
 
@@ -19,6 +19,9 @@ playlist-sync sync
 
 # Apply immediately without prompting
 playlist-sync sync -y
+
+# Sync a different library (or select one explicitly)
+playlist-sync --library "D:/Music/SongsB" sync
 ```
 
 What `sync` does automatically:
