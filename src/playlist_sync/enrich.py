@@ -16,6 +16,7 @@ from playlist_sync.cleaning import (
     clean_artist_and_title,
     format_artist_tag,
     has_version_mismatch,
+    normalize_genres,
     normalize_for_matching,
     strip_legacy_prefix,
 )
@@ -189,6 +190,16 @@ def search_musicbrainz(
         rel_title = rel.get("title") if rel else None
         rel_date = str((rel or {}).get("date") or "")
         rel_year = int(rel_date[:4]) if len(rel_date) >= 4 and rel_date[:4].isdigit() else None
+        raw_genres = rec.get("genres") or rec.get("tags") or []
+        if isinstance(raw_genres, str):
+            raw_genres = [raw_genres]
+        mb_genres = normalize_genres(
+            [
+                value if isinstance(value, str) else value.get("name")
+                for value in raw_genres
+                if isinstance(value, (str, dict))
+            ]
+        )
 
         candidates.append(
             {
@@ -198,6 +209,7 @@ def search_musicbrainz(
                 "candidate_title": rec_title,
                 "candidate_artist": rec_artist_str,
                 "candidate_album": rel_title,
+                "candidate_genres": mb_genres,
                 "candidate_year": rel_year,
                 "candidate_duration_sec": rec_dur,
                 "cover_art_url": f"{CAA_BASE_URL}/release/{rel_id}/front-500" if rel_id else None,
@@ -242,6 +254,7 @@ def lookup_acoustid(
                 "candidate_title": parsed.title,
                 "candidate_artist": format_artist_tag(parsed.artists),
                 "candidate_album": None,
+                "candidate_genres": [],
                 "candidate_year": None,
                 "candidate_duration_sec": duration_sec,
                 "cover_art_url": None,
@@ -321,6 +334,8 @@ def enrich_track(
     raw_artist = (yt_meta or {}).get("artist") or mp3_info.get("artist")
     raw_album = (yt_meta or {}).get("album") or mp3_info.get("album")
     raw_year = (yt_meta or {}).get("release_year") or mp3_info.get("release_year")
+    yt_genres = normalize_genres((yt_meta or {}).get("genres"))
+    existing_genres = normalize_genres(track.get("genres") or mp3_info.get("genres"))
     fallback_thumb = (yt_meta or {}).get("thumbnail")
     if duration_sec is None and yt_meta:
         duration_sec = yt_meta.get("duration")
@@ -360,6 +375,9 @@ def enrich_track(
         final_title = cand_parsed.title
         final_artist = format_artist_tag(cand_parsed.artists)
         final_album = best.get("candidate_album") or raw_album or ""
+        final_genres = normalize_genres(
+            yt_genres + normalize_genres(best.get("candidate_genres")) + existing_genres
+        )
         final_year = best.get("candidate_year") or raw_year
         cover_bytes = download_cover_art(
             best.get("cover_art_url"), fallback_thumb, session=session
@@ -370,6 +388,7 @@ def enrich_track(
             title=final_title,
             artist=final_artist,
             album=final_album,
+            genres=final_genres,
             release_year=final_year,
             cover_bytes=cover_bytes,
             youtube_id=track.get("youtube_id"),
@@ -383,6 +402,7 @@ def enrich_track(
                 title=final_title,
                 artist=final_artist or None,
                 album=final_album or None,
+                genres=final_genres,
                 release_year=final_year,
                 duration_sec=duration_sec,
                 raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
@@ -396,12 +416,14 @@ def enrich_track(
     cover_bytes = None
     if not mp3_info.get("has_art") and fallback_thumb:
         cover_bytes = download_cover_art(None, fallback_thumb, session=session)
+    fallback_genres = normalize_genres(yt_genres + existing_genres)
 
     write_mp3_tags(
         mp3_path,
         title=fallback_title,
         artist=fallback_artist,
         album=raw_album or "",
+        genres=fallback_genres,
         release_year=raw_year,
         cover_bytes=cover_bytes,
         youtube_id=track.get("youtube_id"),
@@ -417,6 +439,7 @@ def enrich_track(
                 title=fallback_title,
                 artist=fallback_artist or None,
                 album=raw_album or None,
+                genres=fallback_genres,
                 release_year=raw_year,
                 duration_sec=duration_sec,
                 raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
@@ -433,6 +456,7 @@ def enrich_track(
             title=fallback_title,
             artist=fallback_artist or None,
             album=raw_album or None,
+            genres=fallback_genres,
             release_year=raw_year,
             duration_sec=duration_sec,
             raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),

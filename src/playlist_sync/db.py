@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     title                 TEXT,
     artist                TEXT,
     album                 TEXT,
+    genres                TEXT NOT NULL DEFAULT '[]',
     release_year          INTEGER,
     duration_sec          REAL,
     raw_yt_title          TEXT,
@@ -64,6 +65,7 @@ CREATE TABLE IF NOT EXISTS enrichment_candidates (
     candidate_title        TEXT,
     candidate_artist       TEXT,
     candidate_album        TEXT,
+    candidate_genres       TEXT NOT NULL DEFAULT '[]',
     candidate_year         INTEGER,
     candidate_duration_sec REAL,
     cover_art_url          TEXT,
@@ -188,8 +190,14 @@ class LibraryDB:
     # --- Track queries ---
 
     @staticmethod
-    def _row_to_dict(row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
-        return dict(row) if row is not None else None
+    def _track_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        track = dict(row)
+        track["genres"] = json.loads(track["genres"])
+        return track
+
+    @classmethod
+    def _row_to_dict(cls, row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        return cls._track_row_to_dict(row) if row is not None else None
 
     def get_track(self, track_id: int) -> Optional[dict[str, Any]]:
         row = self.conn.execute(
@@ -258,7 +266,7 @@ class LibraryDB:
                 id ASC
         """
         rows = self.conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        return [self._track_row_to_dict(r) for r in rows]
 
     def all_file_paths_lower(self) -> set[str]:
         rows = self.conn.execute(
@@ -304,6 +312,7 @@ class LibraryDB:
         title: Optional[str] = None,
         artist: Optional[str] = None,
         album: Optional[str] = None,
+        genres: Optional[list[str]] = None,
         release_year: Optional[int] = None,
         duration_sec: Optional[float] = None,
         raw_yt_title: Optional[str] = None,
@@ -320,10 +329,10 @@ class LibraryDB:
             """
             INSERT INTO tracks (
                 youtube_id, file_path, source, status, position, anchor_youtube_id,
-                title, artist, album, release_year, duration_sec,
+                title, artist, album, genres, release_year, duration_sec,
                 raw_yt_title, raw_yt_uploader, enrichment_status, enrichment_confidence,
                 tags_locked, added_date, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 youtube_id,
@@ -335,6 +344,7 @@ class LibraryDB:
                 title,
                 artist,
                 album,
+                json.dumps(genres or []),
                 release_year,
                 duration_sec,
                 raw_yt_title,
@@ -351,6 +361,8 @@ class LibraryDB:
     def update_track(self, track_id: int, **fields: Any) -> None:
         if not fields:
             return
+        if "genres" in fields:
+            fields["genres"] = json.dumps(fields["genres"])
         if "file_path" in fields and fields["file_path"] is not None:
             fields["file_path"] = str(fields["file_path"]).replace("\\", "/")
         assignments = ", ".join(f"{col} = ?" for col in fields)
@@ -387,10 +399,10 @@ class LibraryDB:
                 """
                 INSERT INTO enrichment_candidates (
                     track_id, provider, mb_recording_id, mb_release_id,
-                    candidate_title, candidate_artist, candidate_album,
+                    candidate_title, candidate_artist, candidate_album, candidate_genres,
                     candidate_year, candidate_duration_sec, cover_art_url,
                     score, score_breakdown_json, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     track_id,
@@ -400,6 +412,7 @@ class LibraryDB:
                     cand.get("candidate_title"),
                     cand.get("candidate_artist"),
                     cand.get("candidate_album"),
+                    json.dumps(cand.get("candidate_genres") or []),
                     cand.get("candidate_year"),
                     cand.get("candidate_duration_sec"),
                     cand.get("cover_art_url"),
@@ -423,7 +436,13 @@ class LibraryDB:
                 "ORDER BY score DESC, id ASC",
                 (track["id"],),
             ).fetchall()
-            track["candidates"] = [dict(c) for c in cands]
+            track["candidates"] = []
+            for candidate in cands:
+                candidate_dict = dict(candidate)
+                candidate_dict["candidate_genres"] = json.loads(
+                    candidate_dict["candidate_genres"]
+                )
+                track["candidates"].append(candidate_dict)
             results.append(track)
         return results
 

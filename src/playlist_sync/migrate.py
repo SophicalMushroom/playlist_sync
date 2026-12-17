@@ -192,6 +192,7 @@ def execute_migration_plan(
                     title=mp3_info.get("title") or entry["title"],
                     artist=mp3_info.get("artist"),
                     album=mp3_info.get("album"),
+                    genres=mp3_info.get("genres"),
                     release_year=mp3_info.get("release_year"),
                     duration_sec=mp3_info.get("duration_sec"),
                     raw_yt_title=entry["title"] if entry["source"] == "youtube" else None,

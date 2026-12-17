@@ -6,7 +6,7 @@ CLI tool that keeps a local MP3 master library in sync with a YouTube playlist�
 
 ## Common Everyday Workflows
 
-Once your library is initialized or migrated, you can run `playlist-sync` from **any directory** (it remembers your default library, or accepts `--library <PATH>` / `PLAYLIST_SYNC_LIBRARY`).
+Once your library is initialized or migrated and the project environment is activated, you can run `playlist-sync` from **any directory** (it remembers your default library, or accepts `--library <PATH>` / `PLAYLIST_SYNC_LIBRARY`). See [Installation](#installation-with-uv) for setup.
 
 ### 1. Sync new YouTube songs & local Explorer drops
 
@@ -22,7 +22,7 @@ playlist-sync sync -y
 ```
 
 What `sync` does automatically:
-- **New YouTube songs:** Downloads as `.mp3` keeping the downloaded title as the filename (only unsafe filesystem characters removed), embeds `TXXX:youtube_id`, enriches ID3 metadata (`Title`, `Artist`, `Album`, square-cropped cover art), and updates `Playlist.m3u8`.
+- **New YouTube songs:** Downloads as `.mp3` keeping the downloaded title as the filename (only unsafe filesystem characters removed), embeds `TXXX:youtube_id`, enriches ID3 metadata (`Title`, `Artist`, `Album`, multiple `Genre` values, square-cropped cover art), and updates `Playlist.m3u8`.
 - **Files dropped directly into `Songs/`:** Adopts any untracked `.mp3` files as `manual` tracks (ordered by modified time at the end) and enriches their ID3 tags.
 - **Files deleted from `Songs/`:** Marks them `removed` in SQLite so future syncs **never re-download** them.
 - **Videos deleted/privated on YouTube:** Marks them `orphaned` while keeping the MP3, tags, and playlist position intact (and automatically reactivates them if restored later).
@@ -35,7 +35,7 @@ If any new tracks receive uncertain MusicBrainz matches, `playlist-sync` notifie
 playlist-sync review
 ```
 
-Shows each flagged track alongside its candidate MusicBrainz matches (with title, artist, album, duration comparison, and confidence score). You can:
+Shows each flagged track alongside its candidate MusicBrainz matches (with title, artist, album, genres, duration comparison, and confidence score). You can:
 - Enter `1` / `2` / `3` to accept a candidate and lock tags
 - Press `e` to edit Title / Artist / Album manually and lock tags
 - Press `k` to keep the current fallback tags and lock them
@@ -63,6 +63,8 @@ playlist-sync list --review-pending
 # Overall summary and pending review alert
 playlist-sync status
 ```
+
+**Referencing a song:** Commands that take a `SONG` (`tag`, `move`, `remove`, and the `--after` / `--before` options) accept its 1-based position (the **Pos** column in `list`, e.g. `playlist-sync tag 52 --genre "Pop"`), `#<id>` (database ID), a YouTube video ID, or part of the title/filename (e.g. `"Popcorn"`). If a title matches more than one track, you are shown the matches and asked to pick one. Positions shift after `move` or `remove`, so check `playlist-sync list` first. (`restore` only searches removed tracks, so it takes `#<id>`, a YouTube ID, or a title instead of a position.)
 
 ### 4. Add local MP3s at a specific position
 
@@ -100,6 +102,9 @@ playlist-sync move "Rare Track" --bottom
 ```bash
 # Fix tags and lock the track against future auto-enrichment
 playlist-sync tag "Popcorn 2002" --title "Popcorn" --artist "Fisher Price" --year 2002
+
+# Set multiple genres (replaces the track's current genre list)
+playlist-sync tag "Popcorn 2002" --genre "Pop, Dance"
 
 # Embed custom square-cropped cover art
 playlist-sync tag 52 --art "C:/Downloads/cover.jpg"
@@ -145,7 +150,7 @@ playlist-sync sync
 
 ### Python Dependencies
 
-Installed automatically via `pip install -e .`:
+Declared in `pyproject.toml` and installed automatically by uv:
 - `typer>=0.12` — Type-hinted CLI framework
 - `rich>=13.7` — Formatted tables, status panels, prompts, and console logging
 - `yt-dlp[default]>=2025.1` — YouTube playlist and audio metadata extraction/downloading
@@ -154,15 +159,55 @@ Installed automatically via `pip install -e .`:
 - `requests>=2.31` — MusicBrainz API and Cover Art Archive lookups
 
 Optional Python extras:
-- `pip install -e ".[fingerprint]"` — Installs `pyacoustid` for optional AcoustID fingerprinting (requires `fpcalc` + an AcoustID API key)
-- `pip install -e ".[dev]"` — Installs `pytest` for running the offline test suite
+- `fingerprint` — Installs `pyacoustid` for optional AcoustID fingerprinting (requires `fpcalc` + an AcoustID API key)
+- `dev` — Installs `pytest` for running the offline test suite
 
-### Installation
+### Installation with uv
 
-```bash
+1. [Install uv](https://docs.astral.sh/uv/getting-started/installation/). On Windows, you can use:
+
+   ```powershell
+   winget install --id=astral-sh.uv -e
+   ```
+
+   On Linux, use the official installer:
+
+   ```bash
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   ```
+
+   Open a new terminal if `uv` is not found.
+
+2. On Windows or Linux, from the project directory, create the environment and install the project and its test dependencies:
+
+```text
 cd playlist_sync
-pip install -e ".[dev]"
+uv sync --extra dev
 ```
+
+uv uses `pyproject.toml` to determine the Python version and dependencies, downloading a compatible Python version if needed. It creates a local `.venv` and a `uv.lock` file with resolved dependency versions. The `.venv` is not committed; the lockfile can be used to reproduce the dependency versions.
+
+For optional audio fingerprinting, include the extra when syncing:
+
+```text
+uv sync --extra dev --extra fingerprint
+```
+
+uv installs Python packages only; install FFmpeg, Deno, and (if needed) Chromaprint separately and make sure they are on your PATH. On Linux, use your distribution's package manager for FFmpeg and Chromaprint; see the [Deno installation guide](https://docs.deno.com/runtime/getting_started/installation/) for Deno.
+
+3. Activate the environment in each new terminal to use `playlist-sync` from any directory:
+
+   ```powershell
+   # Windows PowerShell
+   .\.venv\Scripts\Activate.ps1
+   ```
+
+   ```bash
+   # Linux or macOS
+   source .venv/bin/activate
+   ```
+
+   Then run `playlist-sync --help`. Alternatively, without activation, run `uv run playlist-sync --help` from the project directory. To leave an activated environment, run `deactivate`.
 
 ---
 
@@ -174,16 +219,20 @@ pip install -e ".[dev]"
 # 1. Preview migration without modifying anything
 playlist-sync migrate --legacy-metadata metadata.json --dry-run
 
-# 2. Migrate to SQLite, remove '00001 - ' prefixes, embed TXXX:youtube_id, create Playlist.m3u8 & .stignore
+# 2. Migrate to SQLite, remove '00001 - ' prefixes, import existing ID3 genres,
+#    embed TXXX:youtube_id, create Playlist.m3u8 & .stignore
 playlist-sync migrate --legacy-metadata metadata.json
 
 # 3. Verify everything matches 1:1
 playlist-sync doctor
 
-# 4. Enrich existing songs in resumable batches (Ctrl+C safe)
+# 4. Enrich existing songs, including YouTube-first genres plus genres from accepted
+#    MusicBrainz matches, in resumable batches (Ctrl+C safe)
 playlist-sync enrich --limit 100
 playlist-sync review
 ```
+
+Genre values are stored as multiple ID3 `TCON` values. Enrichment keeps YouTube genres first and adds distinct genres from an accepted MusicBrainz match; manual `--genre` values are comma-separated and replace the current list.
 
 ### Option B: Starting a brand-new library
 
@@ -195,7 +244,7 @@ playlist-sync init \
 
 ### Moving your master library to Linux
 
-Copy your `Songs/` folder (including `.playlist_sync.db`) to your Linux machine, install the package (`pip install -e .`), ensure `ffmpeg` and `deno` are on PATH, and register the new path:
+Copy your `Songs/` folder (including `.playlist_sync.db`) to your Linux machine, set up and activate the project environment as described in [Installation](#installation-with-uv), ensure `ffmpeg` and `deno` are on PATH, and register the new path:
 
 ```bash
 playlist-sync --library ~/Music/Songs config --set-default
@@ -242,5 +291,7 @@ playlist-sync config --confidence-auto 0.88 --confidence-review 0.60
 ### Running tests
 
 ```bash
-pytest
+uv run --extra dev pytest
 ```
+
+Run this from the project directory; `--extra dev` ensures pytest is installed.

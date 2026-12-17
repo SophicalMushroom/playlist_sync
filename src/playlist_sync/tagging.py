@@ -7,9 +7,11 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Optional
 
-from mutagen.id3 import APIC, ID3, TALB, TDRC, TIT2, TPE1, TXXX
+from mutagen.id3 import APIC, ID3, TALB, TCON, TDRC, TIT2, TPE1, TXXX
 from mutagen.mp3 import MP3
 from PIL import Image
+
+from playlist_sync.cleaning import normalize_genres
 
 logger = logging.getLogger("playlist_sync.tagging")
 
@@ -21,6 +23,7 @@ def read_mp3_info(filepath: Path) -> dict[str, Any]:
         "title": None,
         "artist": None,
         "album": None,
+        "genres": [],
         "release_year": None,
         "has_art": False,
         "youtube_id": None,
@@ -47,6 +50,9 @@ def read_mp3_info(filepath: Path) -> dict[str, Any]:
     info["title"] = _first_text("TIT2")
     info["artist"] = _first_text("TPE1")
     info["album"] = _first_text("TALB")
+    genre_frame = tags.get("TCON")
+    if genre_frame and getattr(genre_frame, "text", None):
+        info["genres"] = normalize_genres(genre_frame.text)
 
     year_raw = _first_text("TDRC")
     if year_raw and len(year_raw) >= 4 and year_raw[:4].isdigit():
@@ -92,6 +98,7 @@ def write_mp3_tags(
     title: Optional[str] = None,
     artist: Optional[str] = None,
     album: Optional[str] = None,
+    genres: Optional[list[str]] = None,
     release_year: Optional[int] = None,
     cover_bytes: Optional[bytes] = None,
     youtube_id: Optional[str] = None,
@@ -116,6 +123,13 @@ def write_mp3_tags(
     _set_or_clear("TIT2", TIT2, title)
     _set_or_clear("TPE1", TPE1, artist)
     _set_or_clear("TALB", TALB, album)
+    if genres is not None:
+        cleaned_genres = normalize_genres(genres)
+        if cleaned_genres:
+            tags.delall("TCON")
+            tags.add(TCON(encoding=3, text=cleaned_genres))
+        elif clear_blank_standard:
+            tags.delall("TCON")
 
     if release_year is not None:
         tags.delall("TDRC")

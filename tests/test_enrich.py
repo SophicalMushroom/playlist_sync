@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from playlist_sync.db import LibraryDB
 from playlist_sync.enrich import enrich_track, score_candidate
 from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
+from playlist_sync.youtube import _normalize_yt_info
 from conftest import make_jpeg_bytes
 
 
@@ -45,6 +46,14 @@ def test_score_candidate_duration_veto_and_version_penalty() -> None:
     assert remix_score < 0.75
 
 
+def test_youtube_metadata_normalizes_multiple_genres() -> None:
+    metadata = _normalize_yt_info(
+        {"title": "Track", "genres": ["Pop", "Rock", "pop"]}, "video-id"
+    )
+
+    assert metadata["genres"] == ["Pop", "Rock"]
+
+
 def test_enrich_auto_tags_high_confidence_match(
     db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
 ) -> None:
@@ -70,6 +79,7 @@ def test_enrich_auto_tags_high_confidence_match(
                 "title": "Aria",
                 "length": int(round(dur * 1000)),
                 "artist-credit": [{"artist": {"name": "Yanni"}}],
+                "tags": [{"name": "Rock"}, {"name": "pop"}],
                 "releases": [
                     {
                         "id": "rel-1",
@@ -87,7 +97,11 @@ def test_enrich_auto_tags_high_confidence_match(
     status = enrich_track(
         db,
         track,
-        yt_meta={"title": "Yanni - Aria (Official Video)", "duration": dur},
+        yt_meta={
+            "title": "Yanni - Aria (Official Video)",
+            "duration": dur,
+            "genres": ["Pop", "Electronic"],
+        },
         session=sess,
     )
     assert status == "auto_tagged"
@@ -96,14 +110,26 @@ def test_enrich_auto_tags_high_confidence_match(
     assert updated["artist"] == "Yanni"
     assert updated["album"] == "Dare to Dream"
     assert updated["release_year"] == 1992
+    assert updated["genres"] == ["Pop", "Electronic", "Rock"]
 
     tags = read_mp3_info(mp3_path)
     assert tags["title"] == "Aria"
     assert tags["artist"] == "Yanni"
     assert tags["album"] == "Dare to Dream"
+    assert tags["genres"] == ["Pop", "Electronic", "Rock"]
     assert tags["has_art"] is True
     # Filename stays completely untouched
     assert mp3_path.exists()
+
+
+def test_write_mp3_tags_round_trips_multiple_genres(
+    lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    mp3_path = make_mp3(lib_dir / "Genres.mp3", frames=120)
+
+    write_mp3_tags(mp3_path, genres=["Rock", "Pop", "rock"])
+
+    assert read_mp3_info(mp3_path)["genres"] == ["Rock", "Pop"]
 
 
 def test_enrich_queues_medium_confidence_for_review_and_applies_square_yt_thumb(

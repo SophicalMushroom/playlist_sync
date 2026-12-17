@@ -312,6 +312,7 @@ def execute_sync_plan(
                         status="active",
                         removed_at=None,
                         duration_sec=info.get("duration_sec"),
+                        genres=info.get("genres"),
                         position=db.next_position(),
                     )
                 else:
@@ -324,6 +325,7 @@ def execute_sync_plan(
                         title=parsed.title,
                         artist=artist_str,
                         album=info.get("album"),
+                        genres=info.get("genres"),
                         release_year=info.get("release_year"),
                         duration_sec=info.get("duration_sec"),
                         enrichment_status="pending",
@@ -384,12 +386,18 @@ def execute_sync_plan(
                         duration_sec=dur,
                         raw_yt_title=yt_meta.get("title") or display_title,
                         raw_yt_uploader=yt_meta.get("uploader"),
+                        genres=yt_meta.get("genres"),
                         enrichment_status="pending",
                         added_date=today,
                         last_seen_at=today,
                     )
 
-                write_mp3_tags(target_path, youtube_id=vid, source="youtube")
+                write_mp3_tags(
+                    target_path,
+                    youtube_id=vid,
+                    source="youtube",
+                    genres=yt_meta.get("genres"),
+                )
                 if enrich_new:
                     track_row = db.get_track(track_id)
                     if track_row:

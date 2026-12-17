@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from playlist_sync.cleaning import normalize_genres
+
 logger = logging.getLogger("playlist_sync.youtube")
 
 
@@ -153,6 +155,7 @@ def _normalize_yt_info(info: dict[str, Any], video_id: str) -> dict[str, Any]:
         "track": info.get("track"),
         "artist": artist,
         "album": info.get("album"),
+        "genres": normalize_genres(info.get("genres") or info.get("genre")),
         "release_year": _parse_release_year(info),
         "duration": info.get("duration"),
         "thumbnail": _pick_thumbnail(info),

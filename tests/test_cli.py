@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from playlist_sync.cli import app
 from playlist_sync.db import LibraryDB
+from playlist_sync.tagging import read_mp3_info
 
 runner = CliRunner()
 
@@ -45,14 +46,34 @@ def test_cli_init_add_move_tag_list_remove_restore_doctor(
 
     # Tag Alpha Track manually and verify it stays locked
     res = runner.invoke(
-        app, ["tag", "Alpha", "--title", "Alpha", "--artist", "DJ Alpha", "--album", "Singles"]
+        app,
+        [
+            "tag",
+            "Alpha",
+            "--title",
+            "Alpha",
+            "--artist",
+            "DJ Alpha",
+            "--album",
+            "Singles",
+            "--genre",
+            "Rock, Pop",
+        ],
     )
     assert res.exit_code == 0, res.output
 
     with LibraryDB.open(lib) as db:
         alpha = db.find_tracks("Alpha")[0]
         assert alpha["artist"] == "DJ Alpha"
+        assert alpha["genres"] == ["Rock", "Pop"]
         assert alpha["tags_locked"] == 1
+    assert read_mp3_info(lib / "Alpha Track.mp3")["genres"] == ["Rock", "Pop"]
+
+    res = runner.invoke(app, ["tag", "Alpha", "--genre", "Jazz"])
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        assert db.find_tracks("Alpha")[0]["genres"] == ["Jazz"]
+    assert read_mp3_info(lib / "Alpha Track.mp3")["genres"] == ["Jazz"]
 
     # Remove Beta Track
     res = runner.invoke(app, ["remove", "Beta", "-y"])
@@ -84,6 +105,7 @@ def test_cli_review_accepts_candidate_and_notifies(
                 status="active",
                 position=1,
                 title="Uncertain Song",
+                genres=["Indie"],
                 enrichment_status="pending_review",
                 enrichment_confidence=0.75,
             )
@@ -97,6 +119,7 @@ def test_cli_review_accepts_candidate_and_notifies(
                         "candidate_title": "Uncertain Song",
                         "candidate_artist": "True Artist",
                         "candidate_album": "True Album",
+                        "candidate_genres": ["Pop"],
                         "candidate_year": 2020,
                         "candidate_duration_sec": 3.1,
                         "cover_art_url": None,
@@ -116,8 +139,10 @@ def test_cli_review_accepts_candidate_and_notifies(
         t = db.get_by_youtube_id("yt_rev")
         assert t["artist"] == "True Artist"
         assert t["album"] == "True Album"
+        assert t["genres"] == ["Indie", "Pop"]
         assert t["enrichment_status"] == "reviewed"
         assert t["tags_locked"] == 1
+    assert read_mp3_info(lib / "Uncertain Song.mp3")["genres"] == ["Indie", "Pop"]
 
 
 def test_cli_rejects_non_mp3_and_supports_restore_and_export(

@@ -19,6 +19,7 @@ from playlist_sync import __version__
 from playlist_sync.cleaning import (
     clean_artist_and_title,
     format_artist_tag,
+    normalize_genres,
     sanitize_filename,
     unique_filename,
 )
@@ -246,7 +247,7 @@ def migrate(
     )
     console.print(
         "Next: run [bold]playlist-sync doctor[/bold] to verify, or "
-        "[bold]playlist-sync enrich --limit 100[/bold] to populate Artist/Album/Cover Art."
+        "[bold]playlist-sync enrich --limit 100[/bold] to populate Artist/Album/Genre/Cover Art."
     )
 
 
@@ -362,7 +363,7 @@ def enrich(
         True, "--fetch-youtube/--no-fetch-youtube", help="Fetch YouTube JSON metadata for tracks missing raw metadata."
     ),
 ) -> None:
-    """Populate ID3 Artist, Title, Album, and Cover Art for pending tracks (Ctrl+C safe)."""
+    """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks."""
     with _open_db(ctx) as db:
         tracks = db.list_tracks(statuses=("active", "orphaned"))
         target_statuses = {"pending", "fallback_only"} if recheck_fallbacks else {"pending"}
@@ -448,6 +449,7 @@ def review(ctx: typer.Context) -> None:
                     f"  [cyan][{c_idx}][/cyan] [bold]{cand.get('candidate_title')}[/bold] — "
                     f"{cand.get('candidate_artist') or '?'}  "
                     f"[dim]| Album: {cand.get('candidate_album') or '-'} "
+                    f"| Genres: {', '.join(cand.get('candidate_genres') or []) or '-'} "
                     f"({cand.get('candidate_year') or '-'}) | Dur: {cdur_str} | Score: {cand['score']:.2f}[/dim]"
                 )
 
@@ -473,6 +475,9 @@ def review(ctx: typer.Context) -> None:
                 final_title = parsed.title
                 final_artist = format_artist_tag(parsed.artists)
                 final_album = cand.get("candidate_album") or ""
+                final_genres = normalize_genres(
+                    (track.get("genres") or []) + (cand.get("candidate_genres") or [])
+                )
                 final_year = cand.get("candidate_year")
                 cover = download_cover_art(cand.get("cover_art_url"), None)
 
@@ -481,6 +486,7 @@ def review(ctx: typer.Context) -> None:
                     title=final_title,
                     artist=final_artist,
                     album=final_album,
+                    genres=final_genres,
                     release_year=final_year,
                     cover_bytes=cover,
                     clear_blank_standard=True,
@@ -492,6 +498,7 @@ def review(ctx: typer.Context) -> None:
                         title=final_title,
                         artist=final_artist or None,
                         album=final_album or None,
+                        genres=final_genres,
                         release_year=final_year,
                         enrichment_status="reviewed",
                         enrichment_confidence=cand["score"],
@@ -504,11 +511,19 @@ def review(ctx: typer.Context) -> None:
                 new_title = Prompt.ask("Title", default=track.get("title") or "", console=console)
                 new_artist = Prompt.ask("Artist", default=track.get("artist") or "", console=console)
                 new_album = Prompt.ask("Album", default=track.get("album") or "", console=console)
+                new_genres = normalize_genres(
+                    Prompt.ask(
+                        "Genres (comma-separated)",
+                        default=", ".join(track.get("genres") or []),
+                        console=console,
+                    )
+                )
                 write_mp3_tags(
                     mp3_path,
                     title=new_title,
                     artist=new_artist,
                     album=new_album,
+                    genres=new_genres,
                     clear_blank_standard=True,
                 )
                 with db.transaction():
@@ -518,6 +533,7 @@ def review(ctx: typer.Context) -> None:
                         title=new_title.strip() or None,
                         artist=new_artist.strip() or None,
                         album=new_album.strip() or None,
+                        genres=new_genres,
                         enrichment_status="reviewed",
                         tags_locked=1,
                     )
@@ -575,6 +591,7 @@ def list_cmd(
         table.add_column("Title", style="bold")
         table.add_column("Artist")
         table.add_column("Album")
+        table.add_column("Genre")
         table.add_column("State")
         table.add_column("Tags")
 
@@ -588,6 +605,7 @@ def list_cmd(
                 t.get("title") or Path(t.get("file_path") or "").stem,
                 t.get("artist") or "",
                 t.get("album") or "",
+                ", ".join(t.get("genres") or []),
                 state,
                 tag_state,
             )
@@ -666,6 +684,7 @@ def add(
                     title=parsed.title,
                     artist=format_artist_tag(parsed.artists) or None,
                     album=info.get("album"),
+                    genres=info.get("genres"),
                     release_year=info.get("release_year"),
                     duration_sec=info.get("duration_sec"),
                     enrichment_status="pending",
@@ -757,6 +776,9 @@ def tag(
     title: Optional[str] = typer.Option(None, "--title", help="Set ID3 Title."),
     artist: Optional[str] = typer.Option(None, "--artist", help="Set ID3 Artist."),
     album: Optional[str] = typer.Option(None, "--album", help="Set ID3 Album."),
+    genre: Optional[str] = typer.Option(
+        None, "--genre", help="Set comma-separated ID3 genres (replaces existing genres)."
+    ),
     year: Optional[int] = typer.Option(None, "--year", help="Set release year."),
     art: Optional[Path] = typer.Option(None, "--art", exists=True, help="Image file to embed as cover art."),
     lock: bool = typer.Option(True, "--lock/--unlock", help="Lock tags against future auto-enrichment."),
@@ -769,12 +791,14 @@ def tag(
         if art is not None:
             from playlist_sync.tagging import crop_thumbnail_square
             cover_bytes = crop_thumbnail_square(art.read_bytes())
+        genres = normalize_genres(genre) if genre is not None else None
 
         write_mp3_tags(
             mp3_path,
             title=title,
             artist=artist,
             album=album,
+            genres=genres,
             release_year=year,
             cover_bytes=cover_bytes,
             clear_blank_standard=True,
@@ -787,6 +811,8 @@ def tag(
             updates["artist"] = artist.strip() or None
         if album is not None:
             updates["album"] = album.strip() or None
+        if genres is not None:
+            updates["genres"] = genres
         if year is not None:
             updates["release_year"] = year
         if lock:

@@ -9,7 +9,7 @@ from typing import Callable
 from playlist_sync.config import DB_FILENAME, PLAYLIST_FILENAME, STIGNORE_FILENAME
 from playlist_sync.db import LibraryDB
 from playlist_sync.migrate import execute_migration_plan, prepare_migration_plan
-from playlist_sync.tagging import read_mp3_info
+from playlist_sync.tagging import read_mp3_info, write_mp3_tags
 
 
 def test_migration_unprefixes_files_embeds_ids_and_preserves_anchors(
@@ -18,7 +18,8 @@ def test_migration_unprefixes_files_embeds_ids_and_preserves_anchors(
     lib = tmp_path / "Songs"
     lib.mkdir()
     make_mp3(lib / "00001 - Little Bo Peep.mp3")
-    make_mp3(lib / "00002 - Yanni - Aria.mp3")
+    yanni_path = make_mp3(lib / "00002 - Yanni - Aria.mp3")
+    write_mp3_tags(yanni_path, genres=["Classical", "Soundtrack"])
     make_mp3(lib / "00003 - Deleted YT Track.mp3")
 
     legacy_meta = tmp_path / "metadata.json"
@@ -75,6 +76,7 @@ def test_migration_unprefixes_files_embeds_ids_and_preserves_anchors(
     with LibraryDB.open(lib) as db:
         tracks = db.list_tracks(statuses=("active", "orphaned"))
         assert [t["position"] for t in tracks] == [1, 2, 3]
+        assert tracks[1]["genres"] == ["Classical", "Soundtrack"]
         assert tracks[0]["anchor_youtube_id"] is None
         assert tracks[2]["status"] == "orphaned"
         assert tracks[2]["anchor_youtube_id"] == "guRM45nE8L0"

@@ -6,7 +6,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 # Keywords that indicate a meaningfully distinct audio version (must be preserved in ID3 title)
 VERSION_QUALIFIERS = (
@@ -240,6 +240,25 @@ def _dedupe_artists(artists: list[str]) -> list[str]:
 def format_artist_tag(artists: list[str]) -> str:
     """Format an artist list cleanly for ID3 TPE1 and SQLite storage."""
     return ", ".join(_dedupe_artists(artists))
+
+
+def normalize_genres(genres: Any) -> list[str]:
+    """Return trimmed, unique genre names while preserving their original order."""
+    if genres is None:
+        return []
+    values = [genres] if isinstance(genres, str) else genres
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        for item in value.split(","):
+            cleaned = item.strip()
+            key = cleaned.casefold()
+            if cleaned and key not in seen:
+                seen.add(key)
+                result.append(cleaned)
+    return result
 
 
 def _strip_leading_artist(title: str, artists: list[str]) -> str:

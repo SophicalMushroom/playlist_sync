@@ -12,7 +12,7 @@ Overhaul `playlist_sync` into a cross-platform (Windows & Linux) Typer CLI backe
 | **Ordering & filenames** | Flat `Songs/` folder (`.mp3` only) preserving downloaded/original filenames (only problematic/special filesystem characters removed; no `00001 - ` prefixes); oldest-first `Playlist.m3u8` (`1 → N`) generated from SQLite `position` | Cascading renames in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L120-L140); broken orphaned-song placement in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L105-L106) |
 | **Phone & USB sync** | **Syncthing** (`Send Only` desktop → `Receive Only` Android) + simplified `export <dir> [--numbered]` for USB drives | Complex [device.py](file:///c:/Users/ditta/Documents/playlist_sync/device.py) registry + Windows rename-collision bug ([device.py](file:///c:/Users/ditta/Documents/playlist_sync/device.py#L81-L90)) |
 | **CLI framework** | **Typer + Rich** with neat formatted output/tables and clear, readable logging (`--verbose` + `.playlist_sync.log`), discoverable from any working directory (`--library`, env var, `cwd`, or saved default library pointer) | [cli.py](file:///c:/Users/ditta/Documents/playlist_sync/cli.py) Click CLI locked to `cwd` |
-| **Metadata enrichment** | Tiered pipeline (YouTube JSON / optional AcoustID → clean/parse → MusicBrainz + Cover Art Archive) with confidence thresholds, `review` queue (with automatic user notifications when review is needed), square-cropped thumbnail fallback, and locked user tags | Untagged MP3s (currently only `TSSE` encoder tag) |
+| **Metadata enrichment** | Tiered pipeline (YouTube JSON / optional AcoustID → clean/parse → MusicBrainz + Cover Art Archive) with confidence thresholds, YouTube-first genre collection plus distinct genres from accepted MusicBrainz matches, `review` queue (with automatic user notifications when review is needed), square-cropped thumbnail fallback, and locked user tags | Untagged MP3s (currently only `TSSE` encoder tag) |
 | **yt-dlp robustness** | `sys.executable -m yt_dlp`, UTF-8 subprocess decoding, no `--playlist-items 1-2000` cap (YouTube supports 5,000), temp staging dir, single-fetch sync | Hardcoded `"yt-dlp"` & `1-2000` cap in [download.py](file:///c:/Users/ditta/Documents/playlist_sync/download.py#L13-L28); double fetch in [cli.py](file:///c:/Users/ditta/Documents/playlist_sync/cli.py#L334-L347) |
 
 ---
@@ -73,7 +73,7 @@ Stored inside the library folder (`Songs/.playlist_sync.db`) with `PRAGMA journa
    - `status TEXT NOT NULL` (`'active'` | `'orphaned'` | `'removed'`)
    - `position INTEGER` (1-indexed for `active` and `orphaned`; `NULL` for `removed`)
    - `anchor_youtube_id TEXT` (preceding active YouTube video ID for `manual` and `orphaned` tracks so they keep their relative slot when YouTube reorders)
-   - `title TEXT`, `artist TEXT`, `album TEXT`, `release_year INTEGER`, `duration_sec REAL`
+   - `title TEXT`, `artist TEXT`, `album TEXT`, `genres TEXT NOT NULL DEFAULT '[]'` (JSON array), `release_year INTEGER`, `duration_sec REAL`
    - `raw_yt_title TEXT`, `raw_yt_uploader TEXT`
    - `enrichment_status TEXT NOT NULL` (`'pending'` | `'auto_tagged'` | `'pending_review'` | `'reviewed'` | `'fallback_only'`)
    - `enrichment_confidence REAL`
@@ -84,7 +84,7 @@ Stored inside the library folder (`Songs/.playlist_sync.db`) with `PRAGMA journa
    - `track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE`
    - `provider TEXT NOT NULL` (`'musicbrainz'` | `'acoustid'` | `'youtube'`)
    - `mb_recording_id TEXT`, `mb_release_id TEXT`
-   - `candidate_title TEXT`, `candidate_artist TEXT`, `candidate_album TEXT`, `candidate_year INTEGER`, `candidate_duration_sec REAL`, `cover_art_url TEXT`
+   - `candidate_title TEXT`, `candidate_artist TEXT`, `candidate_album TEXT`, `candidate_genres TEXT NOT NULL DEFAULT '[]'` (JSON array), `candidate_year INTEGER`, `candidate_duration_sec REAL`, `cover_art_url TEXT`
    - `score REAL NOT NULL`, `score_breakdown_json TEXT`, `status TEXT NOT NULL` (`'pending'` | `'accepted'` | `'rejected'`)
    - `created_at TEXT NOT NULL`
 4. **`sync_runs`**
@@ -103,7 +103,7 @@ flowchart TD
     T2 --> T3["Tier 3: Query MusicBrainz + Cover Art Archive (1 req/sec rate limit)"]
     T3 --> Score["Score Candidate (title + artist + duration tolerance + version guard)"]
     Score --> High{"Score >= 0.88 and duration OK?"}
-    High -- Yes --> WriteHigh["Write Canonical ID3 Tags + Cover Art; mark auto_tagged"]
+    High -- Yes --> WriteHigh["Write Canonical ID3 Tags + Genre Union + Cover Art; mark auto_tagged"]
     High -- No --> Mid{"Score >= 0.60?"}
     Mid -- Yes --> Queue["Save Candidate in SQLite as pending_review + Apply Safe Fallbacks"]
     Mid -- No --> Fallback["Apply Fallbacks Only; mark fallback_only"]
@@ -126,6 +126,7 @@ flowchart TD
 4. **Fallbacks when no canonical match meets the threshold:**
    - **Artist / Title:** YouTube structured `artist`/`track` → cleanly parsed `"Artist - Title"` → leave `Artist` blank (`""`, never `"Unknown Artist"` or a random re-uploader channel name) and keep cleaned title.
    - **Album:** Leave `Album` (`TALB`) blank when unknown (prevents Android players from grouping unrelated songs under a fake album).
+   - **Genres (`TCON`):** Collect YouTube genres first, then append distinct genres from an accepted MusicBrainz recording match; preserve existing ID3 genres and avoid applying genres from an unaccepted review candidate.
    - **Cover Art (`APIC`):** MusicBrainz Cover Art Archive front cover → fallback to YouTube thumbnail **center-cropped to a 1:1 square JPEG** using `Pillow` → keep existing art (or none) for local MP3s.
 5. **Tag locking & review notifications:**
    - Accepting/editing via `review` or `tag` sets `tags_locked = 1` so future `sync` or `enrich` runs never overwrite manual curation.
@@ -169,10 +170,10 @@ Every command works from any directory (resolves via `--library`, `PLAYLIST_SYNC
 | `sync [--dry-run] [--yes]` | Full single-pass sync: disk drops/deletes, YouTube updates, downloads, auto-enrichment, `.m3u8` update, review notice |
 | `enrich [--limit N] [--only-untagged]` | Resumable batch enrichment for existing/untagged tracks (Ctrl+C safe), notifying if any tracks enter `pending_review` |
 | `review` | Interactive Rich prompt to accept, reject, or manually edit `pending_review` MusicBrainz matches |
-| `list [--source youtube\|manual\|orphaned\|removed] [--search TEXT] [--review-pending]` | Search/inspect library with 1-based positions, status, tags, and enrichment state |
+| `list [--source youtube\|manual\|orphaned\|removed] [--search TEXT] [--review-pending]` | Search/inspect library with 1-based positions, title, artist, album, genres, status, and enrichment state |
 | `add FILES... [--after SONG \| --at POS]` | Validate `.mp3`, copy into `Songs/`, enrich, insert at position, rewrite `.m3u8` |
 | `move SONG (--to POS \| --after SONG \| --before SONG \| --top \| --bottom)` | Update SQLite position/anchor and rewrite `.m3u8` (warns if moving an active `youtube` track) |
-| `tag SONG [--title ...] [--artist ...] [--album ...] [--art FILE] [--lock/--unlock]` | Manually update ID3 tags + SQLite and lock against future enrichment overwrites |
+| `tag SONG [--title ...] [--artist ...] [--album ...] [--genre "A, B"] [--art FILE] [--lock/--unlock]` | Manually update ID3 tags + SQLite; `--genre` replaces the genre list and accepts comma-separated values |
 | `remove SONG [--delete-file/--keep-ignored] [--yes]` | Delete MP3, mark `removed` (ignored from future YouTube syncs), update `.m3u8` |
 | `restore SONG_OR_YT_ID` | Un-ignore a `removed` track (re-enables download on next `sync` or adopts back if file exists) |
 | `export TARGET_DIR [--numbered] [--dry-run] [--yes]` | Mirror library + `.m3u8` to a local folder/USB stick (optional `00001 - ` prefixing on export only, `(size, mtime)` fast-check, safe two-phase renames) |
@@ -197,10 +198,10 @@ Rewrite `README.md` with clear, scannable sections ordered by **most common use 
 3. Execute `playlist-sync migrate --legacy-metadata metadata.json`:
    - Writes `Songs/.playlist_sync.db` (storing `anchor_youtube_id` for all 20 manual tracks based on their current positions)
    - Strips `00001 - ` prefixes from the 715 MP3s (two-phase/collision-safe rename, keeping original filenames intact)
-   - Embeds `TXXX:youtube_id` and `TXXX:source` on all 715 files + reads `mutagen` duration into SQLite
+   - Embeds `TXXX:youtube_id` and `TXXX:source` on all 715 files + reads `mutagen` duration and existing ID3 genres into SQLite
    - Creates `Songs/.stignore` (ignoring `.playlist_sync.db*`, `.playlist_sync.log*`, and `.playlist_sync_tmp/`) and `Songs/Playlist.m3u8`
 4. Run `playlist-sync doctor` to verify all 715 files and `.m3u8` entries match 1:1.
-5. Run `playlist-sync enrich --limit 100` in batches at your convenience to populate `Artist`, `Title`, `Album`, and `Cover Art`, followed by `playlist-sync review` for any flagged uncertain matches.
+5. Run `playlist-sync enrich --limit 100` in batches at your convenience to populate `Artist`, `Title`, `Album`, genres, and `Cover Art`, followed by `playlist-sync review` for any flagged uncertain matches.
 6. Point Syncthing at `C:\Users\ditta\Documents\Songs` (**Send Only**) → Android Music folder (**Receive Only**).
 
 ---
@@ -209,8 +210,8 @@ Rewrite `README.md` with clear, scannable sections ordered by **most common use 
 
 All external dependencies (`yt-dlp`, MusicBrainz HTTP, Cover Art Archive, `fpcalc`) are mocked in tests using `tmp_path` + real `mutagen` ID3 frames + real SQLite DBs:
 - `test_cleaning.py`: Filesystem sanitization preserving original downloaded names (special/illegal char removal only), plus ID3 string cleaning (`Official Video`/`Lyrics` stripping, preservation of `(Remix)`/`(Live)`/`(Mashup)`/`(Gamerip)`, `Artist - Title` splitting, `feat.` extraction to artist list, duplicate artist removal).
-- `test_enrich.py`: Scoring math, duration mismatch veto, remix-vs-studio mismatch guard, threshold routing (`auto_tagged` vs `pending_review` vs `fallback_only`), `tags_locked` protection, `Pillow` 1:1 square center-crop fallback, review notification flags.
+- `test_enrich.py`: Scoring math, duration mismatch veto, remix-vs-studio mismatch guard, threshold routing (`auto_tagged` vs `pending_review` vs `fallback_only`), genre union/deduplication and ID3 multi-value round trips, `tags_locked` protection, `Pillow` 1:1 square center-crop fallback, review notification flags.
 - `test_sync.py`: Explorer drop auto-adoption (`mtime` order), Explorer delete → `removed`/ignored (never re-downloaded), temporary YouTube removal → `orphaned` in place → reactivation in place, partial fetch abort safety, incremental DB commit on mid-sync failure.
 - `test_playlist_and_export.py`: Oldest-first `.m3u8` format (`#EXTM3U`, `#EXTINF`, `/` relative paths, UTF-8, LF), `export --numbered` collision-free two-phase renaming and `(size, mtime)` skip fast-path.
-- `test_migrate.py`: End-to-end migration from a mock legacy `metadata.json` + numbered `.mp3` files into SQLite + unprefixed files + `TXXX:youtube_id`.
-- `test_cli.py`: Typer `CliRunner` smoke tests for `init`, `sync`, `list`, `add`, `move`, `tag`, `remove`, `restore`, `review`, `doctor`, `export`.
+- `test_migrate.py`: End-to-end migration from a mock legacy `metadata.json` + numbered `.mp3` files into SQLite + unprefixed files + `TXXX:youtube_id`, including importing existing ID3 genres.
+- `test_cli.py`: Typer `CliRunner` smoke tests for `init`, `sync`, `list`, `add`, `move`, manual genre replacement via `tag`, `remove`, `restore`, `review`, `doctor`, `export`.
