@@ -48,6 +48,10 @@ class RateLimiter:
 
 _mb_limiter = RateLimiter(1.05)
 
+DEFAULT_DURATION_TOLERANCE_SEC = 60.0
+# Score lost when the duration gap reaches the tolerance; scales linearly from 0
+DURATION_PENALTY_MAX = 0.25
+
 
 def score_candidate(
     query_title: str,
@@ -57,7 +61,7 @@ def score_candidate(
     cand_artist: str,
     cand_duration: Optional[float],
     *,
-    duration_tolerance: float = 5.0,
+    duration_tolerance: float = DEFAULT_DURATION_TOLERANCE_SEC,
 ) -> tuple[float, dict[str, Any]]:
     """Compute a 0.0-1.0 confidence score and breakdown for a candidate match."""
     q_title_norm = normalize_for_matching(query_title)
@@ -65,14 +69,17 @@ def score_candidate(
     if not q_title_norm or not c_title_norm:
         return 0.0, {"reason": "empty_title"}
 
-    # Hard duration veto when both durations exist
+    # Duration gap lowers the score proportionally; only gaps beyond the tolerance are vetoed
     dur_score = 0.5
     dur_diff: Optional[float] = None
+    duration_penalty = 0.0
     if query_duration is not None and cand_duration is not None:
         dur_diff = abs(query_duration - cand_duration)
         if dur_diff > duration_tolerance:
             return 0.0, {"reason": "duration_veto", "duration_diff": round(dur_diff, 2)}
-        dur_score = max(0.0, 1.0 - (dur_diff / max(duration_tolerance, 1.0)) * 0.4)
+        gap_ratio = dur_diff / max(duration_tolerance, 1.0)
+        dur_score = 1.0 - gap_ratio
+        duration_penalty = DURATION_PENALTY_MAX * gap_ratio
 
     title_sim = difflib.SequenceMatcher(None, q_title_norm, c_title_norm).ratio()
 
@@ -91,6 +98,8 @@ def score_candidate(
         base_score = 0.80 * title_sim + 0.20 * dur_score
         if query_duration is None:
             base_score = min(base_score, 0.82)
+
+    base_score -= duration_penalty
 
     version_penalty = 0.0
     if has_version_mismatch(query_title, cand_title):
@@ -138,7 +147,7 @@ def search_musicbrainz(
     artists: list[str],
     duration_sec: Optional[float],
     *,
-    duration_tolerance: float = 5.0,
+    duration_tolerance: float = DEFAULT_DURATION_TOLERANCE_SEC,
     session: Optional[requests.Session] = None,
 ) -> list[dict[str, Any]]:
     """Query MusicBrainz recording search and return scored candidates sorted descending."""
@@ -348,7 +357,7 @@ def enrich_track(
     # Tier 3: Query canonical music catalog (MusicBrainz, plus optional AcoustID)
     auto_threshold = db.get_float_setting("confidence_auto", 0.88)
     review_threshold = db.get_float_setting("confidence_review", 0.60)
-    dur_tol = db.get_float_setting("duration_tolerance_sec", 5.0)
+    dur_tol = db.get_float_setting("duration_tolerance_sec", DEFAULT_DURATION_TOLERANCE_SEC)
     acoustid_key = db.get_setting("acoustid_api_key", "") or ""
 
     candidates = search_musicbrainz(

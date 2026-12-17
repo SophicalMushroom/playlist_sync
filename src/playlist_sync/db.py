@@ -19,7 +19,7 @@ DEFAULT_SETTINGS = {
     "acoustid_api_key": "",
     "confidence_auto": "0.88",
     "confidence_review": "0.60",
-    "duration_tolerance_sec": "5.0",
+    "duration_tolerance_sec": "60.0",
 }
 
 SCHEMA_SQL = """

@@ -64,7 +64,7 @@ Stored inside the library folder (`Songs/.playlist_sync.db`) with `PRAGMA journa
 
 ### Tables
 1. **`settings`** (`key TEXT PRIMARY KEY, value TEXT NOT NULL`)
-   - `schema_version`, `playlist_url`, `cookies_browser` (default `"firefox"`, accepts `"none"`, `"chrome"`, etc. or cookies file path), `acoustid_api_key`, `confidence_auto` (`0.88`), `confidence_review` (`0.60`), `duration_tolerance_sec` (`5.0`).
+   - `schema_version`, `playlist_url`, `cookies_browser` (default `"firefox"`, accepts `"none"`, `"chrome"`, etc. or cookies file path), `acoustid_api_key`, `confidence_auto` (`0.88`), `confidence_review` (`0.60`), `duration_tolerance_sec` (`60.0`).
 2. **`tracks`**
    - `id INTEGER PRIMARY KEY AUTOINCREMENT`
    - `youtube_id TEXT UNIQUE` (`NULL` for manual tracks)
@@ -120,7 +120,7 @@ flowchart TD
    - Extract featured artists (`ft.`, `feat.`, `featuring`) from the title and merge them into the **ID3 `Artist` (`TPE1`) tag** (e.g., `Pitbull, Christina Aguilera`), keeping `Title` (`TIT2`) as the clean song name only.
    - If an artist is confidently identified, strip redundant leading `"Artist - "` from `Title` (`TIT2`).
 3. **Catalog scoring & guardrails (`enrich.py`):**
-   - **Duration veto:** Reject candidates whose length differs by more than `duration_tolerance_sec` (default `5.0s`) when both durations exist.
+   - **Duration guard:** The duration gap lowers the score proportionally (up to −0.25 at the limit, plus a smaller drop in the duration component) so near-exact lengths are auto-accepted and large gaps drift into review. Candidates whose length differs by more than `duration_tolerance_sec` (default `60.0s`, since music videos often have intros/outros) are rejected when both durations exist.
    - **Version-qualifier guard:** Penalize/reject matching a track tagged `(Remix)`, `(Live)`, `(Cover)`, or `(Mashup)` against a standard studio recording that lacks that qualifier (and vice versa).
    - **AcoustID (optional):** When `fpcalc` is on PATH and `acoustid_api_key` is set, fingerprint local-only or low-text-confidence MP3s to resolve `mb_recording_id` directly.
 4. **Fallbacks when no canonical match meets the threshold:**

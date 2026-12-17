@@ -34,11 +34,16 @@ def _mock_session(mb_recordings: list[dict[str, Any]], art_bytes: bytes | None =
 
 
 def test_score_candidate_duration_veto_and_version_penalty() -> None:
-    veto_score, breakdown = score_candidate(
-        "Song", ["Artist"], 200.0, "Song", "Artist", 250.0, duration_tolerance=5.0
-    )
+    veto_score, breakdown = score_candidate("Song", ["Artist"], 200.0, "Song", "Artist", 270.0)
     assert veto_score == 0.0
     assert breakdown["reason"] == "duration_veto"
+
+    # The score falls steadily as the duration gap grows
+    exact, _ = score_candidate("Song", ["Artist"], 200.0, "Song", "Artist", 200.0)
+    near, _ = score_candidate("Song", ["Artist"], 200.0, "Song", "Artist", 205.0)
+    far, _ = score_candidate("Song", ["Artist"], 200.0, "Song", "Artist", 250.0)
+    assert exact > near >= 0.88
+    assert 0.60 <= far < 0.88
 
     remix_score, _ = score_candidate(
         "Rapture (Avicii Remix)", ["Nadia Ali"], 200.0, "Rapture", "Nadia Ali", 200.0
