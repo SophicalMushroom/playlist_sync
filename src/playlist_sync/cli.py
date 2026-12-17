@@ -43,6 +43,7 @@ app = typer.Typer(
     name="playlist-sync",
     help="Manage a local MP3 master library synced from a YouTube playlist.",
     no_args_is_help=True,
+    invoke_without_command=True,
     rich_markup_mode="rich",
 )
 console = Console()

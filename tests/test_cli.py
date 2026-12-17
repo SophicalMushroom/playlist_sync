@@ -8,11 +8,18 @@ from unittest.mock import patch
 
 from typer.testing import CliRunner
 
+from playlist_sync import __version__
 from playlist_sync.cli import app
 from playlist_sync.db import LibraryDB
 from playlist_sync.tagging import read_mp3_info
 
 runner = CliRunner()
+
+
+def test_cli_version() -> None:
+    res = runner.invoke(app, ["--version"])
+    assert res.exit_code == 0, res.output
+    assert res.output.strip() == f"playlist-sync {__version__}"
 
 
 def test_cli_init_add_move_tag_list_remove_restore_doctor(
