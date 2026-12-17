@@ -144,6 +144,8 @@ playlist-sync sync
 
 Enrichment runs in three tiers: it extracts available metadata from YouTube or MP3 tags, cleans the title and artist strings, then searches MusicBrainz and the Cover Art Archive. If MusicBrainz has no confident match, an optional AcoustID lookup can identify the recording from the MP3's audio fingerprint; this requires `fpcalc`, the uv `fingerprint` extra, and an AcoustID API key. High-confidence matches are applied automatically; uncertain matches are queued for review, while low-confidence matches keep safe fallback tags. Tracks with locked tags are skipped so curated metadata is preserved.
 
+MusicBrainz HTTP 503 responses can indicate server load or rate limiting, including other applications sharing your IP address. The app retries a few times with increasing delays. If 503s persist, stop other MusicBrainz clients and try `playlist-sync enrich` again later. To retry tracks previously marked fallback-only, run `playlist-sync enrich --recheck-fallbacks`.
+
 ---
 
 ## Requirements & Dependencies

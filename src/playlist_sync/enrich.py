@@ -26,7 +26,7 @@ from playlist_sync.youtube import fetch_video_metadata
 
 logger = logging.getLogger("playlist_sync.enrich")
 
-MB_USER_AGENT = "PlaylistSync/0.2.0 (https://github.com/dittam/playlist_sync)"
+MB_USER_AGENT = "PlaylistSync/0.2.0 (https://github.com/SophicalMushroom/playlist_sync)"
 MB_BASE_URL = "https://musicbrainz.org/ws/2"
 CAA_BASE_URL = "https://coverartarchive.org"
 
@@ -164,14 +164,31 @@ def search_musicbrainz(
     url = f"{MB_BASE_URL}/recording/?query={urllib.parse.quote(lucene_query)}&fmt=json&limit=8"
     sess = session or requests.Session()
 
-    _mb_limiter.wait()
-    try:
-        resp = sess.get(url, headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"}, timeout=12)
-        if resp.status_code != 200:
-            logger.warning("MusicBrainz returned HTTP %s for '%s'", resp.status_code, title)
+    for attempt in range(4):
+        _mb_limiter.wait()
+        try:
+            resp = sess.get(url, headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"}, timeout=12)
+        except requests.RequestException as exc:
+            logger.warning("MusicBrainz request error for '%s': %s", title, exc)
             return []
+
+        if resp.status_code != 503:
+            break
+        if attempt == 3:
+            raise requests.HTTPError(
+                f"MusicBrainz returned HTTP 503 after retries for '{title}'; try again later",
+                response=resp,
+            )
+        delay = 2 ** (attempt + 1)
+        logger.warning("MusicBrainz returned HTTP 503 for '%s'; retrying in %s seconds", title, delay)
+        time.sleep(delay)
+
+    if resp.status_code != 200:
+        logger.warning("MusicBrainz returned HTTP %s for '%s'", resp.status_code, title)
+        return []
+    try:
         payload = resp.json()
-    except Exception as exc:
+    except ValueError as exc:
         logger.warning("MusicBrainz request error for '%s': %s", title, exc)
         return []
 

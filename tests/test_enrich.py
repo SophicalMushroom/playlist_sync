@@ -6,8 +6,11 @@ from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import MagicMock
 
+import pytest
+import requests
+
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import enrich_track, score_candidate
+from playlist_sync.enrich import enrich_track, score_candidate, search_musicbrainz
 from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import _normalize_yt_info
 from conftest import make_jpeg_bytes
@@ -57,6 +60,57 @@ def test_youtube_metadata_normalizes_multiple_genres() -> None:
     )
 
     assert metadata["genres"] == ["Pop", "Rock"]
+
+
+def test_musicbrainz_retries_503_before_returning_matches(monkeypatch: pytest.MonkeyPatch) -> None:
+    limiter = MagicMock()
+    sleep = MagicMock()
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", limiter)
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", sleep)
+    unavailable = MagicMock(status_code=503)
+    success = MagicMock(status_code=200)
+    success.json.return_value = {"recordings": [{"title": "Song"}]}
+    session = MagicMock()
+    session.get.side_effect = [unavailable, unavailable, success]
+
+    candidates = search_musicbrainz("Song", [], None, session=session)
+
+    assert candidates[0]["candidate_title"] == "Song"
+    assert session.get.call_count == limiter.call_count == 3
+    assert [call.args[0] for call in sleep.call_args_list] == [2, 4]
+
+
+def test_musicbrainz_persistent_503_leaves_track_pending(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="Song.mp3", source="manual",
+            status="active", position=1,
+        )
+    track = db.get_track(tid)
+    assert track is not None
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", lambda _: None)
+    session = MagicMock()
+    session.get.return_value.status_code = 503
+
+    with pytest.raises(requests.HTTPError, match="MusicBrainz.*503"):
+        enrich_track(db, track, session=session)
+
+    assert session.get.call_count == 4
+    assert db.get_track(tid)["enrichment_status"] == "pending"
+
+
+def test_musicbrainz_does_not_retry_other_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    session = MagicMock()
+    session.get.return_value.status_code = 404
+
+    assert search_musicbrainz("Song", [], None, session=session) == []
+    assert session.get.call_count == 1
 
 
 def test_enrich_auto_tags_high_confidence_match(
