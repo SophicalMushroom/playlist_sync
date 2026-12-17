@@ -1,0 +1,191 @@
+"""Tests for tiered metadata enrichment, scoring, thresholds, cover art, and tag locking."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+from unittest.mock import MagicMock
+
+from playlist_sync.db import LibraryDB
+from playlist_sync.enrich import enrich_track, score_candidate
+from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
+from conftest import make_jpeg_bytes
+
+
+def _mock_session(mb_recordings: list[dict[str, Any]], art_bytes: bytes | None = None) -> MagicMock:
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        resp = MagicMock()
+        if "musicbrainz.org" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"recordings": mb_recordings}
+        elif art_bytes is not None:
+            resp.status_code = 200
+            resp.content = art_bytes
+        else:
+            resp.status_code = 404
+            resp.content = b""
+        return resp
+
+    sess.get.side_effect = _get
+    return sess
+
+
+def test_score_candidate_duration_veto_and_version_penalty() -> None:
+    veto_score, breakdown = score_candidate(
+        "Song", ["Artist"], 200.0, "Song", "Artist", 250.0, duration_tolerance=5.0
+    )
+    assert veto_score == 0.0
+    assert breakdown["reason"] == "duration_veto"
+
+    remix_score, _ = score_candidate(
+        "Rapture (Avicii Remix)", ["Nadia Ali"], 200.0, "Rapture", "Nadia Ali", 200.0
+    )
+    assert remix_score < 0.75
+
+
+def test_enrich_auto_tags_high_confidence_match(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    mp3_path = make_mp3(lib_dir / "Yanni - Aria (Official Video).mp3", frames=120)
+    dur = read_mp3_info(mp3_path)["duration_sec"]
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="yt1",
+            file_path="Yanni - Aria (Official Video).mp3",
+            source="youtube",
+            status="active",
+            position=1,
+            duration_sec=dur,
+        )
+    track = db.get_track(tid)
+    assert track is not None
+
+    art = make_jpeg_bytes(400, 400)
+    sess = _mock_session(
+        [
+            {
+                "id": "rec-1",
+                "title": "Aria",
+                "length": int(round(dur * 1000)),
+                "artist-credit": [{"artist": {"name": "Yanni"}}],
+                "releases": [
+                    {
+                        "id": "rel-1",
+                        "title": "Dare to Dream",
+                        "status": "Official",
+                        "date": "1992-03-17",
+                        "release-group": {"primary-type": "Album"},
+                    }
+                ],
+            }
+        ],
+        art_bytes=art,
+    )
+
+    status = enrich_track(
+        db,
+        track,
+        yt_meta={"title": "Yanni - Aria (Official Video)", "duration": dur},
+        session=sess,
+    )
+    assert status == "auto_tagged"
+    updated = db.get_track(tid)
+    assert updated["title"] == "Aria"
+    assert updated["artist"] == "Yanni"
+    assert updated["album"] == "Dare to Dream"
+    assert updated["release_year"] == 1992
+
+    tags = read_mp3_info(mp3_path)
+    assert tags["title"] == "Aria"
+    assert tags["artist"] == "Yanni"
+    assert tags["album"] == "Dare to Dream"
+    assert tags["has_art"] is True
+    # Filename stays completely untouched
+    assert mp3_path.exists()
+
+
+def test_enrich_queues_medium_confidence_for_review_and_applies_square_yt_thumb(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    mp3_path = make_mp3(lib_dir / "Artist - Track Name.mp3", frames=120)
+    dur = read_mp3_info(mp3_path)["duration_sec"]
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="yt2",
+            file_path="Artist - Track Name.mp3",
+            source="youtube",
+            status="active",
+            position=1,
+            duration_sec=dur,
+        )
+    track = db.get_track(tid)
+    assert track is not None
+
+    wide_thumb = make_jpeg_bytes(640, 360)
+    sess = _mock_session(
+        [
+            {
+                "id": "rec-2",
+                "title": "Track Name (Acoustic)",
+                "length": int(round(dur * 1000)),
+                "artist-credit": [{"artist": {"name": "Artist"}}],
+                "releases": [],
+            }
+        ],
+        art_bytes=wide_thumb,
+    )
+
+    status = enrich_track(
+        db,
+        track,
+        yt_meta={
+            "title": "Artist - Track Name",
+            "duration": dur,
+            "thumbnail": "https://img.youtube.com/vi/yt2/maxresdefault.jpg",
+        },
+        session=sess,
+    )
+    assert status == "pending_review"
+    reviews = db.get_pending_reviews()
+    assert len(reviews) == 1
+    assert reviews[0]["candidates"][0]["candidate_title"] == "Track Name (Acoustic)"
+
+    tags = read_mp3_info(mp3_path)
+    assert tags["title"] == "Track Name"
+    assert tags["artist"] == "Artist"
+    assert tags["album"] is None  # blank fallback, no fake placeholder
+    assert tags["has_art"] is True
+
+
+def test_enrich_skips_locked_tracks(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    mp3_path = make_mp3(lib_dir / "Custom.mp3", frames=120)
+    write_mp3_tags(mp3_path, title="My Title", artist="My Artist")
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None,
+            file_path="Custom.mp3",
+            source="manual",
+            status="active",
+            position=1,
+            title="My Title",
+            artist="My Artist",
+            tags_locked=1,
+        )
+    track = db.get_track(tid)
+    assert enrich_track(db, track) == "skipped_locked"
+    assert read_mp3_info(mp3_path)["title"] == "My Title"
+
+
+def test_crop_thumbnail_square() -> None:
+    from io import BytesIO
+    from PIL import Image
+
+    wide = make_jpeg_bytes(640, 360)
+    sq_bytes = crop_thumbnail_square(wide)
+    assert sq_bytes is not None
+    with Image.open(BytesIO(sq_bytes)) as img:
+        assert img.size == (360, 360)

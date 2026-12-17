@@ -1,435 +1,246 @@
 # playlist-sync
 
-CLI tool that manages a local MP3 library synced from a YouTube playlist.  
-Songs are downloaded as MP3s via [yt-dlp](https://github.com/yt-dlp/yt-dlp), automatically numbered by playlist order, and can be mirrored to external devices (phone, USB drive, etc.).
-
-This repo is meant to be uploaded as the top-level `playlist_sync/` folder.
+CLI tool that keeps a local MP3 master library in sync with a YouTube playlist—plus local-only and YouTube-removed tracks—using SQLite, an oldest-first `Playlist.m3u8` file, confidence-scored ID3 tagging, and Syncthing-friendly mirroring to Android.
 
 ---
 
-## Requirements
+## Common Everyday Workflows
 
-- Python 3.10+
-- [FFmpeg](https://ffmpeg.org/download.html) installed and on PATH (used by yt-dlp for audio conversion)
-- `mutagen` is installed automatically and is used to read local MP3 durations during import matching
+Once your library is initialized or migrated, you can run `playlist-sync` from **any directory** (it remembers your default library, or accepts `--library <PATH>` / `PLAYLIST_SYNC_LIBRARY`).
+
+### 1. Sync new YouTube songs & local Explorer drops
+
+```bash
+# Preview what would be downloaded, adopted, orphaned, or marked removed
+playlist-sync sync --dry-run
+
+# Run full sync (prompts to confirm before applying)
+playlist-sync sync
+
+# Apply immediately without prompting
+playlist-sync sync -y
+```
+
+What `sync` does automatically:
+- **New YouTube songs:** Downloads as `.mp3` keeping the downloaded title as the filename (only unsafe filesystem characters removed), embeds `TXXX:youtube_id`, enriches ID3 metadata (`Title`, `Artist`, `Album`, square-cropped cover art), and updates `Playlist.m3u8`.
+- **Files dropped directly into `Songs/`:** Adopts any untracked `.mp3` files as `manual` tracks (ordered by modified time at the end) and enriches their ID3 tags.
+- **Files deleted from `Songs/`:** Marks them `removed` in SQLite so future syncs **never re-download** them.
+- **Videos deleted/privated on YouTube:** Marks them `orphaned` while keeping the MP3, tags, and playlist position intact (and automatically reactivates them if restored later).
+
+If any new tracks receive uncertain MusicBrainz matches, `playlist-sync` notifies you immediately after syncing.
+
+### 2. Review uncertain metadata matches
+
+```bash
+playlist-sync review
+```
+
+Shows each flagged track alongside its candidate MusicBrainz matches (with title, artist, album, duration comparison, and confidence score). You can:
+- Enter `1` / `2` / `3` to accept a candidate and lock tags
+- Press `e` to edit Title / Artist / Album manually and lock tags
+- Press `k` to keep the current fallback tags and lock them
+- Press `r` to reject the candidate(s)
+- Press `s` to skip for later or `q` to quit
+
+Locked tracks are never overwritten by future `sync` or `enrich` runs.
+
+### 3. Search and inspect your library
+
+```bash
+# List all tracks with positions, tags, and status
+playlist-sync list
+
+# Search by title, artist, album, or filename
+playlist-sync list -s "yanni"
+
+# Show only manual (never on YouTube) or orphaned (removed from YouTube) songs
+playlist-sync list --source manual
+playlist-sync list --status orphaned
+
+# Show only tracks waiting for metadata review
+playlist-sync list --review-pending
+
+# Overall summary and pending review alert
+playlist-sync status
+```
+
+### 4. Add local MP3s at a specific position
+
+```bash
+# Add one or more MP3s to the end
+playlist-sync add "C:/Downloads/Track 1.mp3" "C:/Downloads/Track 2.mp3"
+
+# Insert right after an existing song
+playlist-sync add "C:/Downloads/Rare Track.mp3" --after "Yanni - Aria"
+
+# Insert at an exact 1-based playlist position
+playlist-sync add "C:/Downloads/Intro.mp3" --at 1
+```
+
+### 5. Reorder songs (without renaming any files)
+
+Because order lives in SQLite and `Playlist.m3u8`, moving songs is instantaneous and never renames MP3 files on disk:
+
+```bash
+# Move a manual/orphaned song after another track
+playlist-sync move "Little Bo Peep" --after "Yanni - Aria"
+
+# Move by current 1-based position number
+playlist-sync move 52 --to 10
+
+# Move to the very start or end
+playlist-sync move "Rare Track" --top
+playlist-sync move "Rare Track" --bottom
+```
+
+*(Note: Active YouTube tracks follow your YouTube playlist order on the next `sync`, while `manual` and `orphaned` tracks stay anchored behind their preceding YouTube song.)*
+
+### 6. Edit ID3 tags manually
+
+```bash
+# Fix tags and lock the track against future auto-enrichment
+playlist-sync tag "Popcorn 2002" --title "Popcorn" --artist "Fisher Price" --year 2002
+
+# Embed custom square-cropped cover art
+playlist-sync tag 52 --art "C:/Downloads/cover.jpg"
+
+# Unlock a track so 'enrich' can re-check it later
+playlist-sync tag 52 --unlock
+```
+
+### 7. Remove or restore a song
+
+```bash
+# Delete the MP3 and ignore its YouTube ID so sync won't re-download it
+playlist-sync remove "Some Song"
+
+# Remove by position without confirmation prompt
+playlist-sync remove 42 -y
+
+# Allow a previously removed YouTube song to be re-downloaded on next sync
+playlist-sync restore "Some Song"
+playlist-sync sync
+```
+
+### 8. Sync PC → Android with Syncthing (Windows or Linux)
+
+`playlist-sync` automatically maintains `.stignore` inside your library folder so `.playlist_sync.db`, `.playlist_sync.log`, and temp download files stay on your PC while your MP3s and `Playlist.m3u8` sync cleanly to Android:
+
+1. **Desktop (Windows or Linux):** Share `Songs/` in Syncthing with Folder Type set to **Send Only**.
+2. **Android phone:** Accept the folder into `/storage/emulated/0/Music/Songs` with Folder Type set to **Receive Only**.
+3. **Android player:** Open `Playlist.m3u8` in a player that reads UTF-8 M3U8 playlists with relative paths (such as Musicolet, Poweramp, Symfonium, or VLC).
 
 ---
 
-## Installation
+## Requirements & Dependencies
+
+### System / External Binaries
+
+| Binary | Required? | Purpose |
+|---|---|---|
+| **Python 3.10+** | Required | Runtime for `playlist-sync` |
+| **FFmpeg** (`ffmpeg` on PATH) | Required | Used by `yt-dlp` to extract and encode downloaded audio to MP3 |
+| **Deno** (`deno` on PATH) | Required | JavaScript runtime used by `yt-dlp` to solve YouTube extraction challenges |
+| **Chromaprint (`fpcalc`)** | Optional | Audio fingerprinting for AcoustID matching on badly named local MP3s |
+
+### Python Dependencies
+
+Installed automatically via `pip install -e .`:
+- `typer>=0.12` — Type-hinted CLI framework
+- `rich>=13.7` — Formatted tables, status panels, prompts, and console logging
+- `yt-dlp[default]>=2025.1` — YouTube playlist and audio metadata extraction/downloading
+- `mutagen>=1.45` — Reading/writing ID3v2 tags, durations, cover art, and `TXXX:youtube_id`
+- `pillow>=10.0` — Center-cropping fallback YouTube thumbnails to 1:1 square JPEG cover art
+- `requests>=2.31` — MusicBrainz API and Cover Art Archive lookups
+
+Optional Python extras:
+- `pip install -e ".[fingerprint]"` — Installs `pyacoustid` for optional AcoustID fingerprinting (requires `fpcalc` + an AcoustID API key)
+- `pip install -e ".[dev]"` — Installs `pytest` for running the offline test suite
+
+### Installation
 
 ```bash
 cd playlist_sync
-pip install -e .
-```
-
-This installs the `playlist-sync` command and all Python dependencies (`click`, `yt-dlp`, `mutagen`).
-
-If you import from a private or sign-in-restricted playlist, make sure you are logged into YouTube in Firefox, because the importer reads playlist data using Firefox browser cookies.
-
----
-
-## File layout
-
-```
-playlist_sync/
-├── README.md
-├── pyproject.toml
-├── cli.py          # Click CLI entry point
-├── device.py       # Device sync logic
-├── download.py     # yt-dlp wrapper
-├── metadata.py     # metadata.json read/write
-├── sync.py         # Core sync algorithm
-└── utils.py        # Filename helpers
+pip install -e ".[dev]"
 ```
 
 ---
 
-## How it works
+## First-Time Setup & Migration
 
-`playlist-sync` keeps a `metadata.json` file in the working directory that records:
-
-- The YouTube playlist URL being tracked
-- The path to the local MP3 library
-- Every tracked song (title, YouTube ID, source, date added)
-- Named external devices
-
-Songs are stored as `<prefix> - <Title>.mp3` (e.g. `00001 - Never Gonna Give You Up.mp3`), where the prefix reflects the song's position in the playlist (bottom / oldest = lowest number, top / most recently added = highest number).
-
----
-
-## Commands
-
-### `import` — register an existing MP3 folder (start here if you already have files)
-
-If you already have a folder of MP3s downloaded from your playlist (plus any manual tracks), use `import` instead of `init`. It fetches the playlist from YouTube, matches your existing files to playlist entries, and registers everything **without re-downloading a single file**. Any playlist songs that are missing from the folder are noted, and a subsequent `sync` will download only those.
-
-Matching happens in three passes so that older local filenames can still line up with changed YouTube titles:
-
-1. Exact title match after filename cleaning.
-2. Aggressive alphanumeric-only match to handle punctuation differences such as apostrophes, `&`, and commas.
-3. Similarity match for title changes such as `Official Music Video` becoming `Official Video`.
-
-For the similarity pass, the importer also compares song length when it is available. If both local and YouTube durations are present and differ by more than 5 seconds, the match is rejected.
+### Option A: Migrating an existing `metadata.json` + numbered (`00001 - `) library
 
 ```bash
-playlist-sync import --playlist-url <URL> --library <PATH> [--similarity-threshold <N>] [--yes|-y]
+# 1. Preview migration without modifying anything
+playlist-sync migrate --legacy-metadata metadata.json --dry-run
+
+# 2. Migrate to SQLite, remove '00001 - ' prefixes, embed TXXX:youtube_id, create Playlist.m3u8 & .stignore
+playlist-sync migrate --legacy-metadata metadata.json
+
+# 3. Verify everything matches 1:1
+playlist-sync doctor
+
+# 4. Enrich existing songs in resumable batches (Ctrl+C safe)
+playlist-sync enrich --limit 100
+playlist-sync review
 ```
 
-| Option | Required | Description |
-|---|---|---|
-| `--playlist-url` | Yes | Full URL of the YouTube playlist to track |
-| `--library` | Yes | Path to the existing directory that already contains your MP3 files |
-| `--similarity-threshold` | No | Minimum score for the third-pass title match (default `0.85`, range `0`–`1`) |
-| `--yes`, `-y` | No | Auto-accept all similarity matches without prompting |
-| `--duration-tolerance` | No | Maximum allowed difference in seconds between local and YouTube durations before a similarity match is rejected (default `5.0`) |
-
-**Examples**
+### Option B: Starting a brand-new library
 
 ```bash
-playlist-sync import --playlist-url "https://www.youtube.com/playlist?list=PLxxxx" --library "C:/Users/me/Documents/Songs"
-```
-
-**Sample output**
-
-```
-Fetching playlist from YouTube…
-
-Found 3 potential similarity match(es). Please review each:
-
-  Score: 0.92  |  Duration: 3:45 ≈ 3:46
-  YouTube : Dua Lipa - Levitating (Official Music Video)
-  Local   : Dua Lipa - Levitating (Official Video)
-  Accept this match? [Y/n]: y
-
-  Score: 0.88  |  Duration: no duration
-  YouTube : Some Song Remastered 2024
-  Local   : Some Song
-  Accept this match? [Y/n]: n
-
-Matched  139 existing file(s) to playlist entries.
-Imported 4 manual song(s) (not in playlist).
-
-Similarity-matched and accepted (1):
-  [0.92, 3:45 ≈ 3:46] 'Dua Lipa - Levitating (Official Music Video)'
-         → 'Dua Lipa - Levitating (Official Video)'
-
-4 playlist song(s) not found on disk:
-  Brand New Song Added Yesterday
-  Another Missing Track
-  One More
-  Some Song Remastered 2024
-
-Run 'playlist-sync sync' to download the missing songs.
-```
-
-> After `import` completes, all files are renumbered to match the current playlist order. Run `playlist-sync sync` to fetch any songs that weren't on disk yet.
-
-> Each similarity match is shown individually before being accepted. Rejected matches are treated as missing songs and downloaded by the next `sync` run.
-
-> Use `--yes` / `-y` to skip all prompts and auto-accept every similarity match — useful when you are confident the files are correct or when running non-interactively.
-
-> To widen or narrow what counts as a similarity match, use `--similarity-threshold` (default `0.85`). Lower values match more aggressively and should be reviewed carefully.
-
-> To relax or tighten the duration check, use `--duration-tolerance` (default `5.0`). Lower values are stricter; higher values allow more variation between local and YouTube versions.
-
-> If you are importing from a private playlist, use Firefox for the YouTube login session the importer relies on.
-
----
-
-### `init` — set up a new library
-
-Download a YouTube playlist into a new local library.
-
-```bash
-playlist-sync init --playlist-url <URL> --library <PATH>
-```
-
-| Option | Required | Description |
-|---|---|---|
-| `--playlist-url` | Yes | Full URL of the YouTube playlist to track |
-| `--library` | Yes | Path to the local directory where MP3 files will be stored (created if it doesn't exist) |
-
-**Examples**
-
-```bash
-# Windows
-playlist-sync init --playlist-url "https://www.youtube.com/playlist?list=PLxxxx" --library "C:/Users/me/Documents/Songs"
-
-# macOS / Linux
-playlist-sync init --playlist-url "https://www.youtube.com/playlist?list=PLxxxx" --library "~/Music/MySongs"
-```
-
-> Only needs to be run once per library. Creates `metadata.json` in the current directory and immediately downloads the full playlist.
-
----
-
-### `sync` — pull new songs from the playlist
-
-Fetch the YouTube playlist and download any songs added since the last sync. Songs removed from the playlist are marked as **orphaned** (the MP3 is kept but no longer tracked as a YouTube source). Manual songs keep their relative position during renumbering, staying behind the same neighboring YouTube song when possible.
-
-By default, a preview of changes is shown and you are asked to confirm before anything is applied.
-
-```bash
-playlist-sync sync [--dry-run] [--yes|-y]
-```
-
-| Option | Description |
-|---|---|
-| `--dry-run` | Preview what would change without downloading or renaming anything (no confirmation prompt) |
-| `--yes`, `-y` | Skip the confirmation prompt and apply changes immediately |
-
-**Examples**
-
-```bash
-# Normal sync (preview + confirm)
-playlist-sync sync
-
-# See what would change without being asked to confirm
-playlist-sync sync --dry-run
-
-# Apply immediately (useful in scripts / CI)
-playlist-sync sync --yes
-```
-
-**Sample output**
-
-```
-Will add (3):
-  Some New Song
-  Another New Song
-  Yet Another Banger
-
-Will orphan (removed from playlist) (1):
-  Old Song That Got Removed
-
-Apply these changes? [y/N]: y
-
-Applying changes…
-
-Added (3):
-  Some New Song
-  Another New Song
-  Yet Another Banger
-
-Orphaned (removed from playlist) (1):
-  Old Song That Got Removed
-```
-
----
-
-### `status` — show library info
-
-Print a summary of the current library state.
-
-```bash
-playlist-sync status
-```
-
-**Sample output**
-
-```
-Playlist URL : https://www.youtube.com/playlist?list=PLxxxx
-Library path : C:/Users/me/Documents/Songs
-Songs        : 142 total  (139 YouTube, 2 manual, 1 orphaned)
-Devices:
-  phone            →  D:/Music
-  car-usb          →  E:/Music
-```
-
----
-
-### `add` — add a local MP3 to the library
-
-Copy an existing MP3 file into the library and register it in metadata. Use the source file's normal name; do not add the numeric prefix yourself. The song is appended to the end of the list by default (highest prefix number), and the correct prefix is generated automatically.
-
-```bash
-playlist-sync add <FILE> [--position <N>]
-```
-
-| Argument / Option | Description |
-|---|---|
-| `FILE` | Path to an existing `.mp3` file |
-| `--position`, `-p` | 1-indexed position to insert at (1 = first entry / lowest prefix number). Defaults to the end of the list |
-
-**Examples**
-
-```bash
-# Add to the end of the list by default
-playlist-sync add "C:/Downloads/My Favourite Track.mp3"
-
-# Add at position 5
-playlist-sync add "C:/Downloads/My Favourite Track.mp3" --position 5
-playlist-sync add "C:/Downloads/My Favourite Track.mp3" -p 5
-```
-
-> The file is copied into the library and all existing files are renumbered automatically.
-
-> If you use `--position`, the song is inserted there and the prefix is still assigned automatically by the tool.
-
----
-
-### `remove` — remove a song from the library
-
-Delete an MP3 and remove it from metadata. You can identify the song by its position number or by part of its title.
-
-```bash
-playlist-sync remove <TITLE_OR_POSITION>
-```
-
-| Argument | Description |
-|---|---|
-| `TITLE_OR_POSITION` | A position number (e.g. `42`) or a case-insensitive substring of the song title |
-
-A confirmation prompt is shown before the file is deleted.
-
-**Examples**
-
-```bash
-# Remove by position number
-playlist-sync remove 42
-
-# Remove by title (case-insensitive substring match)
-playlist-sync remove "never gonna"
-
-# Remove by exact title
-playlist-sync remove "Never Gonna Give You Up"
-```
-
-> If the title substring matches multiple songs, a list of matches is printed and you must be more specific. All remaining files are renumbered after removal.
-
----
-
-### `device` — manage external devices
-
-Sub-command group for syncing the library to external devices (phones, USB drives, etc.).
-
-#### `device add` — register a device
-
-```bash
-playlist-sync device add <NAME> <PATH>
-```
-
-| Argument | Description |
-|---|---|
-| `NAME` | A short name for the device (used with `device sync`) |
-| `PATH` | Absolute path to the device's music folder |
-
-**Examples**
-
-```bash
-playlist-sync device add phone "D:/Music"
-playlist-sync device add car-usb "E:/Playlist"
-```
-
-#### `device remove` — unregister a device
-
-```bash
-playlist-sync device remove <NAME>
-```
-
-**Example**
-
-```bash
-playlist-sync device remove car-usb
-```
-
-#### `device sync` — mirror the library to a device
-
-Copy new/changed songs to the device, rename files whose prefix changed, and delete files that are no longer in the library. A manifest file (`.playlist_sync_manifest.json`) is written to the device to track what was synced.
-
-By default, a preview of changes is shown and you are asked to confirm before anything is applied.
-
-```bash
-playlist-sync device sync <NAME_OR_PATH> [--dry-run] [--yes|-y]
-```
-
-| Argument / Option | Description |
-|---|---|
-| `NAME_OR_PATH` | A registered device name (e.g. `phone`) or a direct path to any directory |
-| `--dry-run` | Preview changes without copying, renaming, or deleting anything (no confirmation prompt) |
-| `--yes`, `-y` | Skip the confirmation prompt and apply changes immediately |
-
-**Examples**
-
-```bash
-# Sync to a registered device by name (preview + confirm)
-playlist-sync device sync phone
-
-# Sync to an ad-hoc path without registering it first
-playlist-sync device sync "D:/Music"
-
-# Dry run to a registered device
-playlist-sync device sync phone --dry-run
-
-# Apply immediately without confirmation
-playlist-sync device sync phone --yes
-```
-
-**Sample output**
-
-```
-Device 'phone' → D:/Music
-Syncing to: D:/Music
-
-Will copy (5):
-  00140 - Brand New Song.mp3
-  ...
-
-Will rename (prefix changed) (2):
-  00041 - Old Title.mp3 → 00042 - Old Title.mp3
-  ...
-
-Will delete (1):
-  00099 - Removed Song.mp3
-
-137 file(s) already up to date.
-
-Apply these changes? [y/N]: y
-
-Applying changes…
-Done.
-```
-
----
-
-## Typical workflow
-
-### Starting fresh (no existing files)
-
-```bash
-# 1. One-time setup — download the full playlist into a new folder
 playlist-sync init \
   --playlist-url "https://www.youtube.com/playlist?list=PLxxxx" \
-  --library "C:/Users/me/Music/MyPlaylist"
+  --library "C:/Users/me/Documents/Songs"
 ```
 
-### Starting with an existing folder
+### Moving your master library to Linux
+
+Copy your `Songs/` folder (including `.playlist_sync.db`) to your Linux machine, install the package (`pip install -e .`), ensure `ffmpeg` and `deno` are on PATH, and register the new path:
 
 ```bash
-# 1. Register your existing files — nothing is re-downloaded
-playlist-sync import \
-  --playlist-url "https://www.youtube.com/playlist?list=PLxxxx" \
-  --library "C:/Users/me/Music/MyPlaylist"
-
-# 2. Download any playlist songs that weren't in your folder yet
-playlist-sync sync
+playlist-sync --library ~/Music/Songs config --set-default
+playlist-sync doctor
 ```
 
-### Ongoing use (after either starting point)
+Because SQLite stores relative paths and `Playlist.m3u8` uses `/` separators, everything works identically on Linux.
+
+---
+
+## Occasional & Advanced Commands
+
+### Export to a USB drive or external folder
 
 ```bash
-# Register your devices (optional, one-time)
-playlist-sync device add phone "D:/Music"
+# Mirror MP3s and Playlist.m3u8 to a USB drive (preview first)
+playlist-sync export "E:/Music" --dry-run
+playlist-sync export "E:/Music"
 
-# Check what's new without committing
-playlist-sync sync --dry-run
+# Add '00001 - ' prefixes ONLY on the USB export (for car stereos that sort by filename)
+playlist-sync export "E:/Music" --numbered -y
+```
 
-# Pull new songs
-playlist-sync sync
+### Health check, logging, and settings
 
-# Mirror to your phone
-playlist-sync device sync phone
+```bash
+# Check for missing files, untracked MP3s, missing tags, or stale temp files
+playlist-sync doctor
+playlist-sync doctor --fix
 
-# Check library health
-playlist-sync status
+# Run any command with verbose debug logging (also saved to Songs/.playlist_sync.log)
+playlist-sync -v sync --dry-run
+
+# Reconcile only local Explorer drops/deletes without contacting YouTube
+playlist-sync sync --skip-youtube
+
+# View or update settings (browser cookies, AcoustID key, confidence thresholds)
+playlist-sync config --cookies-browser firefox
+playlist-sync config --cookies-browser none
+playlist-sync config --acoustid-key "YOUR_KEY"
+playlist-sync config --confidence-auto 0.88 --confidence-review 0.60
+```
+
+### Running tests
+
+```bash
+pytest
 ```

@@ -4,17 +4,28 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "playlist-sync"
-version = "0.1.0"
-description = "CLI tool to sync a YouTube playlist to a local MP3 library and external devices"
+version = "0.2.0"
+description = "CLI tool to manage a local MP3 library synced from a YouTube playlist with SQLite, M3U8 ordering, and tiered metadata enrichment"
 requires-python = ">=3.10"
 dependencies = [
-    "click>=8.0",
+    "typer>=0.12",
+    "rich>=13.7",
     "yt-dlp[default]>=2025.1",
     "mutagen>=1.45",
+    "pillow>=10.0",
+    "requests>=2.31",
 ]
 
-[project.scripts]
-playlist-sync = "cli:cli"
+[project.optional-dependencies]
+fingerprint = ["pyacoustid>=1.3"]
+dev = ["pytest>=8.0"]
 
-[tool.setuptools]
-py-modules = ["cli", "device", "download", "metadata", "sync", "utils"]
+[project.scripts]
+playlist-sync = "playlist_sync.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
