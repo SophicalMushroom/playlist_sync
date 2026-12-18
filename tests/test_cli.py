@@ -138,7 +138,7 @@ def test_cli_review_accepts_candidate_and_notifies(
     res = runner.invoke(app, ["status"])
     assert "need metadata review" in res.output
 
-    with patch("playlist_sync.cli.download_cover_art", return_value=None):
+    with patch("playlist_sync.cli.resolve_cover_art", return_value=None):
         res = runner.invoke(app, ["review"], input="1\n")
     assert res.exit_code == 0, res.output
 
@@ -190,4 +190,122 @@ def test_cli_rejects_non_mp3_and_supports_restore_and_export(
     res = runner.invoke(app, ["export", str(usb), "--dry-run"])
     assert res.exit_code == 0, res.output
     assert not usb.exists()
+
+
+def test_cli_config_masks_gemini_key_and_supports_clear(
+    tmp_path: Path,
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLCFG", "--library", str(lib), "--no-download"],
+    )
+
+    res = runner.invoke(app, ["config", "--gemini-key", "SuperSecretKey123"])
+    assert res.exit_code == 0, res.output
+    assert "SuperSecretKey123" not in res.output
+    assert "Su" in res.output and "23" in res.output  # masked but recognizable prefix/suffix
+    with LibraryDB.open(lib) as db:
+        assert db.get_setting("gemini_api_key") == "SuperSecretKey123"
+
+    res = runner.invoke(app, ["config", "--gemini-key", "x", "--clear-gemini-key"])
+    assert res.exit_code != 0
+
+    res = runner.invoke(app, ["config", "--clear-gemini-key"])
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        assert db.get_setting("gemini_api_key") == ""
+
+    res = runner.invoke(app, ["config", "--gemini-model", "gemini-test-model"])
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        assert db.get_setting("gemini_model") == "gemini-test-model"
+
+
+def test_cli_add_no_gemini_flag_skips_gemini_even_with_key_configured(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLNG", "--library", str(lib), "--no-download"],
+    )
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            db.set_setting("gemini_api_key", "fake-key")
+
+    ext = make_mp3(tmp_path / "Local Track.mp3")
+
+    def _should_not_be_called(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("Gemini must not be called when --no-gemini is passed")
+
+    with patch("playlist_sync.enrich.resolve_batches", side_effect=_should_not_be_called), patch(
+        "playlist_sync.enrich.query_gemini_batch", side_effect=_should_not_be_called
+    ), patch("playlist_sync.enrich.search_musicbrainz", return_value=[]):
+        res = runner.invoke(app, ["add", str(ext), "--no-gemini"])
+    assert res.exit_code == 0, res.output
+
+    with LibraryDB.open(lib) as db:
+        track = db.find_tracks("Local Track")[0]
+        assert track["enrichment_status"] == "fallback_only"
+
+
+def test_cli_review_accept_merges_unknown_gemini_fields_with_current_tags(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLGEM", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Gemini Song.mp3")
+
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id="yt_gem",
+                file_path="Gemini Song.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Gemini Song",
+                album="Kept Album",
+                release_year=2015,
+                genres=["Indie"],
+                enrichment_status="pending_review",
+                enrichment_confidence=0.4,
+            )
+            db.replace_pending_candidates(
+                tid,
+                [
+                    {
+                        "provider": "gemini",
+                        "mb_recording_id": None,
+                        "mb_release_id": None,
+                        "candidate_title": "Real Title",
+                        "candidate_artist": "Real Artist",
+                        # No album/year supplied by Gemini: acceptance should keep the current ones.
+                        "candidate_album": None,
+                        "candidate_genres": ["Pop"],
+                        "candidate_year": None,
+                        "candidate_duration_sec": None,
+                        "cover_art_url": None,
+                        "score": 0.4,
+                        "score_breakdown": {"model": "gemini-test", "self_reported": True},
+                    }
+                ],
+            )
+
+    with patch("playlist_sync.cli.resolve_cover_art", return_value=None):
+        res = runner.invoke(app, ["review"], input="1\n")
+    assert res.exit_code == 0, res.output
+
+    with LibraryDB.open(lib) as db:
+        t = db.get_by_youtube_id("yt_gem")
+        assert t["artist"] == "Real Artist"
+        assert t["album"] == "Kept Album"  # merged, not cleared
+        assert t["release_year"] == 2015  # merged, not cleared
+        assert t["genres"] == ["Indie", "Pop"]
+    tags = read_mp3_info(lib / "Gemini Song.mp3")
+    assert tags["album"] == "Kept Album"
 

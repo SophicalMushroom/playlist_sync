@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -10,8 +11,9 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from playlist_sync.config import DB_FILENAME
+from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 DEFAULT_SETTINGS = {
     "schema_version": SCHEMA_VERSION,
@@ -20,6 +22,8 @@ DEFAULT_SETTINGS = {
     "confidence_auto": "0.88",
     "confidence_review": "0.60",
     "duration_tolerance_sec": "60.0",
+    "gemini_api_key": "",
+    "gemini_model": DEFAULT_GEMINI_MODEL,
 }
 
 SCHEMA_SQL = """
@@ -44,6 +48,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration_sec          REAL,
     raw_yt_title          TEXT,
     raw_yt_uploader       TEXT,
+    raw_yt_thumbnail      TEXT,
     enrichment_status     TEXT NOT NULL DEFAULT 'pending'
                           CHECK (enrichment_status IN (
                               'pending', 'auto_tagged', 'pending_review', 'reviewed', 'fallback_only'
@@ -59,7 +64,7 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE TABLE IF NOT EXISTS enrichment_candidates (
     id                     INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id               INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-    provider               TEXT NOT NULL CHECK (provider IN ('musicbrainz', 'acoustid', 'youtube')),
+    provider               TEXT NOT NULL CHECK (provider IN ('musicbrainz', 'acoustid', 'youtube', 'gemini')),
     mb_recording_id        TEXT,
     mb_release_id          TEXT,
     candidate_title        TEXT,
@@ -104,7 +109,7 @@ class LibraryDB:
 
     @classmethod
     def open(cls, library_path: Path) -> "LibraryDB":
-        """Open an existing SQLite library database."""
+        """Open an existing SQLite library database, migrating its schema if needed."""
         db_path = library_path / DB_FILENAME
         if not db_path.exists():
             raise FileNotFoundError(f"Database not found: {db_path}")
@@ -112,7 +117,9 @@ class LibraryDB:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=DELETE;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        return cls(library_path, conn)
+        db = cls(library_path, conn)
+        db._migrate_if_needed()
+        return db
 
     @classmethod
     def init_new(
@@ -143,6 +150,107 @@ class LibraryDB:
             db.set_setting("playlist_url", playlist_url)
             db.set_setting("cookies_browser", cookies_browser)
         return db
+
+    def _migrate_if_needed(self) -> None:
+        """Run any pending schema migrations, in order, starting from the stored version."""
+        current = int(self.get_setting("schema_version", "1") or "1")
+        if current < 2:
+            self._migrate_v1_to_v2()
+
+    def _migrate_v1_to_v2(self) -> None:
+        """Rebuild enrichment_candidates to allow provider='gemini' and add raw_yt_thumbnail.
+
+        Backs up the database file before the first migration, runs the DDL rebuild in a
+        single transaction (rolling back entirely on any failure so the library stays at
+        schema version 1), and is idempotent (skipped once schema_version >= 2).
+        """
+        backup_path = self.db_path.with_name(self.db_path.name + ".pre-v2.bak")
+        if not backup_path.exists():
+            self.conn.commit()
+            shutil.copy2(self.db_path, backup_path)
+
+        prev_isolation = self.conn.isolation_level
+        self.conn.isolation_level = None  # Take manual control of the transaction for DDL.
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.execute("BEGIN;")
+            self.conn.execute(
+                """
+                CREATE TABLE enrichment_candidates_new (
+                    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+                    track_id               INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                    provider               TEXT NOT NULL CHECK (provider IN ('musicbrainz', 'acoustid', 'youtube', 'gemini')),
+                    mb_recording_id        TEXT,
+                    mb_release_id          TEXT,
+                    candidate_title        TEXT,
+                    candidate_artist       TEXT,
+                    candidate_album        TEXT,
+                    candidate_genres       TEXT NOT NULL DEFAULT '[]',
+                    candidate_year         INTEGER,
+                    candidate_duration_sec REAL,
+                    cover_art_url          TEXT,
+                    score                  REAL NOT NULL,
+                    score_breakdown_json   TEXT,
+                    status                 TEXT NOT NULL DEFAULT 'pending'
+                                           CHECK (status IN ('pending', 'accepted', 'rejected')),
+                    created_at             TEXT NOT NULL
+                );
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO enrichment_candidates_new (
+                    id, track_id, provider, mb_recording_id, mb_release_id,
+                    candidate_title, candidate_artist, candidate_album, candidate_genres,
+                    candidate_year, candidate_duration_sec, cover_art_url, score,
+                    score_breakdown_json, status, created_at
+                )
+                SELECT
+                    id, track_id, provider, mb_recording_id, mb_release_id,
+                    candidate_title, candidate_artist, candidate_album, candidate_genres,
+                    candidate_year, candidate_duration_sec, cover_art_url, score,
+                    score_breakdown_json, status, created_at
+                FROM enrichment_candidates;
+                """
+            )
+            self.conn.execute("DROP TABLE enrichment_candidates;")
+            self.conn.execute(
+                "ALTER TABLE enrichment_candidates_new RENAME TO enrichment_candidates;"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_candidates_track_status "
+                "ON enrichment_candidates(track_id, status);"
+            )
+            self.conn.execute("ALTER TABLE tracks ADD COLUMN raw_yt_thumbnail TEXT;")
+
+            fk_violations = self.conn.execute(
+                "PRAGMA foreign_key_check(enrichment_candidates);"
+            ).fetchall()
+            if fk_violations:
+                raise RuntimeError(
+                    "Foreign key check failed while migrating enrichment_candidates to schema v2"
+                )
+
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('schema_version', '2') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+            )
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('gemini_api_key', '') "
+                "ON CONFLICT(key) DO NOTHING;"
+            )
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('gemini_model', ?) "
+                "ON CONFLICT(key) DO NOTHING;",
+                (DEFAULT_GEMINI_MODEL,),
+            )
+            self.conn.execute("COMMIT;")
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.isolation_level = prev_isolation
 
     def close(self) -> None:
         self.conn.close()
@@ -317,6 +425,7 @@ class LibraryDB:
         duration_sec: Optional[float] = None,
         raw_yt_title: Optional[str] = None,
         raw_yt_uploader: Optional[str] = None,
+        raw_yt_thumbnail: Optional[str] = None,
         enrichment_status: str = "pending",
         enrichment_confidence: Optional[float] = None,
         tags_locked: int = 0,
@@ -330,9 +439,9 @@ class LibraryDB:
             INSERT INTO tracks (
                 youtube_id, file_path, source, status, position, anchor_youtube_id,
                 title, artist, album, genres, release_year, duration_sec,
-                raw_yt_title, raw_yt_uploader, enrichment_status, enrichment_confidence,
-                tags_locked, added_date, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                raw_yt_title, raw_yt_uploader, raw_yt_thumbnail, enrichment_status,
+                enrichment_confidence, tags_locked, added_date, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 youtube_id,
@@ -349,6 +458,7 @@ class LibraryDB:
                 duration_sec,
                 raw_yt_title,
                 raw_yt_uploader,
+                raw_yt_thumbnail,
                 enrichment_status,
                 enrichment_confidence,
                 tags_locked,

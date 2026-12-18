@@ -38,8 +38,8 @@ If any new tracks receive uncertain MusicBrainz matches, `playlist-sync` notifie
 playlist-sync review
 ```
 
-Shows each flagged track alongside its candidate MusicBrainz matches (with title, artist, album, genres, duration comparison, and confidence score). You can:
-- Enter `1` / `2` / `3` to accept a candidate and lock tags
+Shows each flagged track alongside its candidate matches — MusicBrainz/AcoustID first by score, then any Gemini match (always listed, with its self-reported score marked `(unverified)` since it is never directly compared with catalog scores) — with title, artist, album, genres, duration comparison, and provider/confidence score. You can:
+- Enter `1` / `2` / `3` to accept a candidate and lock tags (unknown fields a candidate doesn't supply are merged with — not cleared from — the track's current tags; existing embedded artwork and year are preserved)
 - Press `e` to edit Title / Artist / Album manually and lock tags
 - Press `k` to keep the current fallback tags and lock them
 - Press `r` to reject the candidate(s)
@@ -142,9 +142,38 @@ playlist-sync sync
 
 ## How Metadata Enrichment Works
 
-Enrichment runs in three tiers: it extracts available metadata from YouTube or MP3 tags, cleans the title and artist strings, then searches MusicBrainz and the Cover Art Archive. If MusicBrainz has no confident match, an optional AcoustID lookup can identify the recording from the MP3's audio fingerprint; this requires `fpcalc`, the uv `fingerprint` extra, and an AcoustID API key. High-confidence matches are applied automatically; uncertain matches are queued for review, while low-confidence matches keep safe fallback tags. Tracks with locked tags are skipped so curated metadata is preserved.
+Enrichment runs in tiers: it extracts available metadata from YouTube or MP3 tags, cleans the title and artist strings, then searches MusicBrainz and the Cover Art Archive. If MusicBrainz has no confident match, an optional AcoustID lookup can identify the recording from the MP3's audio fingerprint; this requires `fpcalc`, the uv `fingerprint` extra, and an AcoustID API key. High-confidence matches are applied automatically; uncertain matches are queued for review, while low-confidence matches keep safe fallback tags. Tracks with locked tags are skipped so curated metadata is preserved.
 
 MusicBrainz HTTP 503 responses can indicate server load or rate limiting, including other applications sharing your IP address. The app retries a few times with increasing delays. If 503s persist, stop other MusicBrainz clients and try `playlist-sync enrich` again later. To retry tracks previously marked fallback-only, run `playlist-sync enrich --recheck-fallbacks`.
+
+Cover art always follows the same priority on every code path (automatic match, review acceptance, or fallback): keep any artwork a file already has; otherwise use the official Cover Art Archive release cover when one is available and downloads successfully; otherwise use the cropped square YouTube thumbnail. A track with no YouTube source and no existing art is simply skipped.
+
+### Optional Gemini fallback enrichment
+
+When MusicBrainz/AcoustID don't reach the automatic-tag confidence threshold, `playlist-sync` can optionally ask Google's Gemini API to identify the track from its (possibly messy) filename, cleaned title, and artist guesses — useful for poorly tagged uploads where the catalog search comes up empty or ambiguous. This is **off by default** and only runs once a Gemini API key is configured:
+
+```bash
+# Enable: set an API key (get one from https://aistudio.google.com/apikey)
+playlist-sync config --gemini-key "YOUR_GEMINI_API_KEY"
+
+# Optionally choose a different model (default shown)
+playlist-sync config --gemini-model "gemini-4-hydrogen"
+
+# Disable again later
+playlist-sync config --clear-gemini-key
+
+# Or just skip it for a single run, even with a key configured
+playlist-sync sync --no-gemini
+playlist-sync enrich --no-gemini
+playlist-sync add song.mp3 --no-gemini
+```
+
+Notes:
+- The key is stored as **plaintext** in the library's `.playlist_sync.db`; it is masked in `playlist-sync config` output and never written to logs or error messages, but anyone who can read/copy/back up the database file can read it. Treat library backups accordingly.
+- `sync`, `enrich`, and multi-file `add` batch every unresolved track in the run into as few Gemini requests as practical (a request holds up to ~50 tracks) to stay well under the free tier's per-minute request limit.
+- Only the filename, a cleaned title/artist guess, and existing tags are sent — never the full file path, a YouTube URL, the raw uploader name, or audio. Gemini is asked to answer purely from its own knowledge (no web browsing/search grounding) and to say so when it doesn't recognize a song rather than guessing.
+- Every Gemini match is queued for review like any other uncertain match — its confidence is self-reported by the model and is never compared with MusicBrainz/AcoustID scores. Gemini candidates are listed first in `playlist-sync review` and labeled `(unverified)`.
+- `gemini-4-hydrogen` is currently free of charge on the Gemini API free tier and supports structured JSON output (verified against https://ai.google.dev/gemini-api/docs/pricing and https://ai.google.dev/gemini-api/docs/rate-limits at the time of writing). Google's free tier terms may permit using submitted content to improve their products, and free-tier eligibility is not a guarantee you won't be billed — check your Google Cloud project's billing and quota settings. Model names, pricing, and rate limits can change over time; `playlist-sync` cannot enforce or verify your Google billing configuration for you.
 
 ---
 
@@ -167,7 +196,7 @@ Declared in `pyproject.toml` and installed automatically by uv:
 - `yt-dlp[default]>=2025.1` — YouTube playlist and audio metadata extraction/downloading
 - `mutagen>=1.45` — Reading/writing ID3v2 tags, durations, cover art, and `TXXX:youtube_id`
 - `pillow>=10.0` — Center-cropping fallback YouTube thumbnails to 1:1 square JPEG cover art
-- `requests>=2.31` — MusicBrainz API and Cover Art Archive lookups
+- `requests>=2.31` — MusicBrainz API, Cover Art Archive, and (when configured) Gemini API lookups
 
 Optional Python extras:
 - `fingerprint` — Installs `pyacoustid` for optional AcoustID fingerprinting (requires `fpcalc` + an AcoustID API key)
@@ -264,6 +293,10 @@ playlist-sync doctor
 
 Because SQLite stores relative paths and `Playlist.m3u8` uses `/` separators, everything works identically on Linux.
 
+### Database schema updates
+
+Opening a library (any command) automatically applies any pending SQLite schema migration in a single transaction — it rolls back entirely on failure, is safe to re-run, and a `.playlist_sync.db.pre-v2.bak` backup of the database file is created before the first such migration runs. No manual steps or confirmation are required.
+
 ---
 
 ## Occasional & Advanced Commands
@@ -292,11 +325,13 @@ playlist-sync -v sync --dry-run
 # Reconcile only local Explorer drops/deletes without contacting YouTube
 playlist-sync sync --skip-youtube
 
-# View or update settings (browser cookies, AcoustID key, confidence thresholds)
+# View or update settings (browser cookies, AcoustID key, confidence thresholds, Gemini key/model)
 playlist-sync config --cookies-browser firefox
 playlist-sync config --cookies-browser none
 playlist-sync config --acoustid-key "YOUR_KEY"
 playlist-sync config --confidence-auto 0.88 --confidence-review 0.60
+playlist-sync config --gemini-key "YOUR_GEMINI_API_KEY"
+playlist-sync config --clear-gemini-key
 ```
 
 ### Running tests

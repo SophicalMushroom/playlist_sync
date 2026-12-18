@@ -28,12 +28,14 @@ from playlist_sync.config import (
     TEMP_DIRNAME,
     configure_logging,
     ensure_stignore,
+    mask_secret,
     resolve_library_path,
     save_default_library,
 )
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import download_cover_art, enrich_track
+from playlist_sync.enrich import enrich_tracks_batch, resolve_cover_art
 from playlist_sync.export import execute_export_plan, prepare_export_plan
+from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 from playlist_sync.migrate import execute_migration_plan, prepare_migration_plan
 from playlist_sync.playlist import refresh_anchors, write_m3u8
 from playlist_sync.sync import _scan_disk_mp3s, execute_sync_plan, prepare_sync_plan
@@ -154,6 +156,9 @@ def init(
     no_enrich: bool = typer.Option(
         False, "--no-enrich", help="Skip MusicBrainz metadata enrichment during initial sync."
     ),
+    no_gemini: bool = typer.Option(
+        False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
+    ),
 ) -> None:
     """Initialize a new master library and perform the initial playlist sync."""
     lib_arg = library or (ctx.obj or {}).get("library")
@@ -185,6 +190,7 @@ def init(
             db,
             plan,
             enrich_new=not no_enrich,
+            use_gemini=not no_gemini,
             progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] {t}"),
         )
         _print_bullet_section("Downloaded", result.added, "green")
@@ -261,6 +267,9 @@ def sync(
         False, "--force-orphan", help="Allow orphaning even if playlist fetch drops sharply."
     ),
     no_enrich: bool = typer.Option(False, "--no-enrich", help="Skip MusicBrainz enrichment for new tracks."),
+    no_gemini: bool = typer.Option(
+        False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
+    ),
     skip_youtube: bool = typer.Option(
         False, "--skip-youtube", help="Only reconcile local disk drops/deletes and regenerate Playlist.m3u8."
     ),
@@ -338,6 +347,7 @@ def sync(
             db,
             plan,
             enrich_new=not no_enrich,
+            use_gemini=not no_gemini,
             progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] Downloading: {t}"),
         )
 
@@ -363,6 +373,9 @@ def enrich(
     fetch_youtube: bool = typer.Option(
         True, "--fetch-youtube/--no-fetch-youtube", help="Fetch YouTube JSON metadata for tracks missing raw metadata."
     ),
+    no_gemini: bool = typer.Option(
+        False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
+    ),
 ) -> None:
     """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks."""
     with _open_db(ctx) as db:
@@ -381,29 +394,31 @@ def enrich(
             return
 
         console.print(f"Enriching [bold]{len(queue)}[/bold] track(s)… (Ctrl+C anytime to stop safely)")
-        counts = {"auto_tagged": 0, "pending_review": 0, "fallback_only": 0, "errors": 0}
+        counts = {"auto_tagged": 0, "pending_review": 0, "fallback_only": 0, "error": 0, "skipped_locked": 0}
+        seen = 0
+
+        def _progress(track: dict[str, Any], status: str) -> None:
+            nonlocal seen
+            seen += 1
+            counts[status] = counts.get(status, 0) + 1
+            label = track.get("title") or track.get("file_path") or f"#{track['id']}"
+            badge = {
+                "auto_tagged": "[green]auto[/green]",
+                "pending_review": "[yellow]review[/yellow]",
+                "fallback_only": "[dim]fallback[/dim]",
+                "error": "[red]error[/red]",
+                "skipped_locked": "[dim]locked[/dim]",
+            }.get(status, status)
+            console.print(f"  [{seen}/{len(queue)}] {badge} {label}")
 
         try:
-            for idx, track in enumerate(queue, start=1):
-                label = track.get("title") or track.get("file_path") or f"#{track['id']}"
-                try:
-                    status = enrich_track(
-                        db,
-                        track,
-                        fetch_yt_if_missing=fetch_youtube and not track.get("raw_yt_title"),
-                    )
-                    if status in counts:
-                        counts[status] += 1
-                    badge = {
-                        "auto_tagged": "[green]auto[/green]",
-                        "pending_review": "[yellow]review[/yellow]",
-                        "fallback_only": "[dim]fallback[/dim]",
-                    }.get(status, status)
-                    console.print(f"  [{idx}/{len(queue)}] {badge} {label}")
-                except Exception as exc:
-                    counts["errors"] += 1
-                    logger.warning("Failed enriching '%s': %s", label, exc)
-                    console.print(f"  [{idx}/{len(queue)}] [red]error[/red] {label}: {exc}")
+            enrich_tracks_batch(
+                db,
+                queue,
+                fetch_yt_if_missing=fetch_youtube,
+                use_gemini=not no_gemini,
+                progress_cb=_progress,
+            )
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted — progress saved so far.[/yellow]")
 
@@ -412,7 +427,7 @@ def enrich(
             f"\nDone: [green]{counts['auto_tagged']} auto-tagged[/green], "
             f"[yellow]{counts['pending_review']} pending review[/yellow], "
             f"{counts['fallback_only']} fallback-only, "
-            f"[red]{counts['errors']} error(s)[/red]."
+            f"[red]{counts['error']} error(s)[/red]."
         )
         _notify_pending_reviews(db)
 
@@ -446,12 +461,19 @@ def review(ctx: typer.Context) -> None:
             for c_idx, cand in enumerate(cands, start=1):
                 cdur = cand.get("candidate_duration_sec")
                 cdur_str = f"{int(cdur // 60)}:{int(cdur % 60):02d}" if cdur else "?"
+                provider = cand.get("provider") or "?"
+                score_label = (
+                    f"Score: {cand['score']:.2f} (unverified)"
+                    if provider == "gemini"
+                    else f"Score: {cand['score']:.2f}"
+                )
                 console.print(
                     f"  [cyan][{c_idx}][/cyan] [bold]{cand.get('candidate_title')}[/bold] — "
                     f"{cand.get('candidate_artist') or '?'}  "
-                    f"[dim]| Album: {cand.get('candidate_album') or '-'} "
+                    f"[dim]| Provider: {provider} "
+                    f"| Album: {cand.get('candidate_album') or '-'} "
                     f"| Genres: {', '.join(cand.get('candidate_genres') or []) or '-'} "
-                    f"({cand.get('candidate_year') or '-'}) | Dur: {cdur_str} | Score: {cand['score']:.2f}[/dim]"
+                    f"({cand.get('candidate_year') or '-'}) | Dur: {cdur_str} | {score_label}[/dim]"
                 )
 
             console.print(
@@ -470,17 +492,21 @@ def review(ctx: typer.Context) -> None:
             if choice.isdigit() and 1 <= int(choice) <= len(cands):
                 cand = cands[int(choice) - 1]
                 parsed = clean_artist_and_title(
-                    cand.get("candidate_title") or "",
+                    cand.get("candidate_title") or track.get("title") or "",
                     known_artist=cand.get("candidate_artist"),
                 )
-                final_title = parsed.title
-                final_artist = format_artist_tag(parsed.artists)
-                final_album = cand.get("candidate_album") or ""
+                final_title = parsed.title or track.get("title") or ""
+                final_artist = format_artist_tag(parsed.artists) or track.get("artist") or ""
+                # Merge unknown/missing candidate fields with current tags rather than clearing them.
+                final_album = cand.get("candidate_album") or track.get("album") or ""
                 final_genres = normalize_genres(
                     (track.get("genres") or []) + (cand.get("candidate_genres") or [])
                 )
-                final_year = cand.get("candidate_year")
-                cover = download_cover_art(cand.get("cover_art_url"), None)
+                final_year = cand.get("candidate_year") or track.get("release_year")
+                mp3_info = read_mp3_info(mp3_path)
+                cover = resolve_cover_art(
+                    mp3_info, cand.get("cover_art_url"), track.get("raw_yt_thumbnail")
+                )
 
                 write_mp3_tags(
                     mp3_path,
@@ -623,6 +649,9 @@ def add(
     after: Optional[str] = typer.Option(None, "--after", help="Insert right after the matching track."),
     at: Optional[int] = typer.Option(None, "--at", "-p", help="1-based position to insert at."),
     no_enrich: bool = typer.Option(False, "--no-enrich", help="Skip MusicBrainz metadata lookup."),
+    no_gemini: bool = typer.Option(
+        False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
+    ),
 ) -> None:
     """Add one or more local MP3 files into the master library."""
     with _open_db(ctx) as db:
@@ -646,7 +675,7 @@ def add(
 
         taken_lower = db.all_file_paths_lower()
         today = date.today().isoformat()
-        pending_reviews = 0
+        added_track_ids: list[int] = []
 
         for offset, src in enumerate(files):
             src_resolved = src.expanduser().resolve()
@@ -701,15 +730,17 @@ def add(
                 db.set_positions(ordered_ids)
                 refresh_anchors(db)
 
-            if not no_enrich:
-                row = db.get_track(track_id)
-                if row and enrich_track(db, row) == "pending_review":
-                    pending_reviews += 1
-
+            added_track_ids.append(track_id)
             updated = db.get_track(track_id)
             console.print(
                 f"[green]Added[/green] [bold]{target_name}[/bold] at position [cyan]{updated['position']}[/cyan]."
             )
+
+        pending_reviews = 0
+        if not no_enrich and added_track_ids:
+            rows = [r for r in (db.get_track(tid) for tid in added_track_ids) if r]
+            statuses = enrich_tracks_batch(db, rows, use_gemini=not no_gemini)
+            pending_reviews = sum(1 for s in statuses.values() if s == "pending_review")
 
         write_m3u8(db)
         if pending_reviews:
@@ -1048,9 +1079,22 @@ def config(
     acoustid_key: Optional[str] = typer.Option(None, "--acoustid-key", help="Optional AcoustID API key for audio fingerprinting."),
     confidence_auto: Optional[float] = typer.Option(None, "--confidence-auto", help="Minimum score (0-1) to auto-tag."),
     confidence_review: Optional[float] = typer.Option(None, "--confidence-review", help="Minimum score (0-1) to queue for review."),
+    gemini_key: Optional[str] = typer.Option(
+        None, "--gemini-key", help="Set the Gemini API key enabling optional fallback enrichment (stored as plaintext)."
+    ),
+    clear_gemini_key: bool = typer.Option(
+        False, "--clear-gemini-key", help="Clear the configured Gemini API key, disabling Gemini fallback enrichment."
+    ),
+    gemini_model: Optional[str] = typer.Option(
+        None, "--gemini-model", help=f"Gemini model to use for fallback enrichment (default: {DEFAULT_GEMINI_MODEL})."
+    ),
     set_default: bool = typer.Option(False, "--set-default", help="Remember this library as the default path."),
 ) -> None:
     """View or update library configuration settings."""
+    if gemini_key is not None and clear_gemini_key:
+        console.print("[red]Use either --gemini-key or --clear-gemini-key, not both.[/red]")
+        raise typer.Exit(code=1)
+
     with _open_db(ctx) as db:
         with db.transaction():
             if cookies_browser is not None:
@@ -1061,6 +1105,12 @@ def config(
                 db.set_setting("confidence_auto", str(confidence_auto))
             if confidence_review is not None:
                 db.set_setting("confidence_review", str(confidence_review))
+            if gemini_key is not None:
+                db.set_setting("gemini_api_key", gemini_key)
+            if clear_gemini_key:
+                db.set_setting("gemini_api_key", "")
+            if gemini_model is not None:
+                db.set_setting("gemini_model", gemini_model)
         if set_default:
             save_default_library(db.library_path)
 
@@ -1068,7 +1118,8 @@ def config(
         table.add_column("Key", style="cyan")
         table.add_column("Value")
         for k, v in db.get_all_settings().items():
-            table.add_row(k, v)
+            display_value = mask_secret(v) if k == "gemini_api_key" else v
+            table.add_row(k, display_value)
         console.print(table)
 
 

@@ -10,7 +10,8 @@ import pytest
 import requests
 
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import enrich_track, score_candidate, search_musicbrainz
+from playlist_sync.enrich import enrich_track, enrich_tracks_batch, score_candidate, search_musicbrainz
+from playlist_sync.gemini import GeminiBatchOutcome, GeminiError, GeminiMatchResult
 from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import _normalize_yt_info
 from conftest import make_jpeg_bytes
@@ -274,3 +275,258 @@ def test_crop_thumbnail_square() -> None:
     assert sq_bytes is not None
     with Image.open(BytesIO(sq_bytes)) as img:
         assert img.size == (360, 360)
+
+
+def _no_mb_session() -> MagicMock:
+    """A session returning no MusicBrainz candidates, forcing the below-threshold path."""
+    return _mock_session([])
+
+
+def test_enrich_track_gemini_match_goes_to_review_ordered_first(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    mp3_path = make_mp3(lib_dir / "noisy filename.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytg1", file_path="noisy filename.mp3", source="youtube",
+            status="active", position=1,
+        )
+        db.set_setting("gemini_api_key", "fake-key")
+    track = db.get_track(tid)
+    assert track is not None
+
+    captured: dict[str, Any] = {}
+
+    def _fake_query(items: Any, *, api_key: str, model: str, session: Any = None, max_retries: int = 5) -> dict[str, GeminiMatchResult]:
+        captured["api_key"] = api_key
+        captured["item_ids"] = [i.item_id for i in items]
+        return {
+            items[0].item_id: GeminiMatchResult(
+                item_id=items[0].item_id,
+                match_status="match",
+                title="Real Song",
+                artists=["Real Artist"],
+                album="Real Album",
+                genres=["Pop"],
+                confidence=0.4,  # below MB review threshold, but Gemini always goes to review
+            )
+        }
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _fake_query)
+
+    status = enrich_track(db, track, session=_no_mb_session())
+
+    assert status == "pending_review"
+    assert captured["api_key"] == "fake-key"
+    reviews = db.get_pending_reviews()
+    assert len(reviews) == 1
+    cands = reviews[0]["candidates"]
+    assert cands[0]["provider"] == "gemini"
+    assert cands[0]["candidate_title"] == "Real Song"
+    assert cands[0]["candidate_artist"] == "Real Artist"
+    assert reviews[0]["enrichment_confidence"] == 0.4
+
+    # Fallback tags (not the unverified Gemini title) stay on the MP3 until accepted in review
+    tags = read_mp3_info(mp3_path)
+    assert tags["title"] != "Real Song"
+
+
+def test_enrich_track_gemini_not_found_falls_back_to_catalog_candidate(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    mp3_path = make_mp3(lib_dir / "Artist - Track Name.mp3", frames=120)
+    dur = read_mp3_info(mp3_path)["duration_sec"]
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytg2", file_path="Artist - Track Name.mp3", source="youtube",
+            status="active", position=1, duration_sec=dur,
+        )
+        db.set_setting("gemini_api_key", "fake-key")
+    track = db.get_track(tid)
+    assert track is not None
+
+    sess = _mock_session(
+        [
+            {
+                "id": "rec-2",
+                "title": "Track Name (Acoustic)",
+                "length": int(round(dur * 1000)),
+                "artist-credit": [{"artist": {"name": "Artist"}}],
+                "releases": [],
+            }
+        ]
+    )
+
+    def _fake_query(items: Any, **_kwargs: Any) -> dict[str, GeminiMatchResult]:
+        return {items[0].item_id: GeminiMatchResult(item_id=items[0].item_id, match_status="not_found")}
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _fake_query)
+
+    status = enrich_track(db, track, session=sess)
+
+    assert status == "pending_review"
+    reviews = db.get_pending_reviews()
+    assert reviews[0]["candidates"][0]["provider"] == "musicbrainz"
+
+
+def test_enrich_track_gemini_provider_error_leaves_track_pending(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    make_mp3(lib_dir / "Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytg3", file_path="Song.mp3", source="youtube", status="active", position=1,
+        )
+        db.set_setting("gemini_api_key", "fake-key")
+    track = db.get_track(tid)
+    assert track is not None
+
+    def _raise(*_args: Any, **_kwargs: Any) -> dict[str, GeminiMatchResult]:
+        raise GeminiError("quota exceeded")
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _raise)
+
+    with pytest.raises(GeminiError):
+        enrich_track(db, track, session=_no_mb_session())
+
+    assert db.get_track(tid)["enrichment_status"] == "pending"
+
+
+def test_enrich_track_disabled_gemini_ignores_key(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    make_mp3(lib_dir / "Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytg4", file_path="Song.mp3", source="youtube", status="active", position=1,
+        )
+        db.set_setting("gemini_api_key", "fake-key")
+    track = db.get_track(tid)
+    assert track is not None
+
+    def _should_not_be_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Gemini should not be called when use_gemini=False")
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _should_not_be_called)
+
+    status = enrich_track(db, track, session=_no_mb_session(), use_gemini=False)
+    assert status == "fallback_only"
+
+
+def test_resolve_cover_art_never_replaces_existing_embedded_art(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    mp3_path = make_mp3(lib_dir / "Yanni - Aria.mp3", frames=120)
+    dur = read_mp3_info(mp3_path)["duration_sec"]
+    write_mp3_tags(mp3_path, cover_bytes=make_jpeg_bytes(400, 400))
+    assert read_mp3_info(mp3_path)["has_art"] is True
+
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytart", file_path="Yanni - Aria.mp3", source="youtube",
+            status="active", position=1, duration_sec=dur,
+        )
+    track = db.get_track(tid)
+    assert track is not None
+
+    sess = _mock_session(
+        [
+            {
+                "id": "rec-1",
+                "title": "Aria",
+                "length": int(round(dur * 1000)),
+                "artist-credit": [{"artist": {"name": "Yanni"}}],
+                "releases": [],
+            }
+        ],
+        art_bytes=make_jpeg_bytes(100, 100),
+    )
+
+    status = enrich_track(
+        db, track, yt_meta={"title": "Yanni - Aria", "duration": dur, "thumbnail": "https://img/thumb.jpg"},
+        session=sess,
+    )
+    assert status == "auto_tagged"
+    # The track's own embedded art is kept; it is not replaced by the catalog cover or the thumbnail.
+    assert read_mp3_info(mp3_path)["has_art"] is True
+
+
+def test_enrich_tracks_batch_sends_one_gemini_request_for_multiple_tracks(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    track_ids = []
+    for i in range(2):
+        make_mp3(lib_dir / f"Song{i}.mp3", frames=120)
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=f"ytb{i}", file_path=f"Song{i}.mp3", source="youtube",
+                status="active", position=i + 1,
+            )
+            track_ids.append(tid)
+    with db.transaction():
+        db.set_setting("gemini_api_key", "fake-key")
+
+    calls: list[int] = []
+
+    def _fake_resolve_batches(items: Any, **_kwargs: Any) -> GeminiBatchOutcome:
+        calls.append(len(items))
+        return GeminiBatchOutcome(
+            results={
+                item.item_id: GeminiMatchResult(item_id=item.item_id, match_status="not_found")
+                for item in items
+            }
+        )
+
+    monkeypatch.setattr("playlist_sync.enrich.resolve_batches", _fake_resolve_batches)
+
+    tracks = [db.get_track(tid) for tid in track_ids]
+    statuses = enrich_tracks_batch(db, tracks, session=_no_mb_session())
+
+    assert calls == [2]  # both tracks resolved in a single batched call
+    assert all(s == "fallback_only" for s in statuses.values())
+
+
+def test_enrich_tracks_batch_isolates_prep_errors_from_other_tracks(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "Bad.mp3", frames=120)
+    make_mp3(lib_dir / "Good.mp3", frames=120)
+    with db.transaction():
+        bad_id = db.insert_track(
+            youtube_id=None, file_path="Bad.mp3", source="manual", status="active", position=1,
+        )
+        good_id = db.insert_track(
+            youtube_id=None, file_path="Good.mp3", source="manual", status="active", position=2,
+        )
+
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", lambda _s: None)
+
+    unavailable = MagicMock(status_code=503)
+    empty_ok = MagicMock(status_code=200)
+    empty_ok.json.return_value = {"recordings": []}
+    session = MagicMock()
+    # "Bad" exhausts all 4 retries (persistent 503); "Good" then succeeds on its first attempt.
+    session.get.side_effect = [unavailable, unavailable, unavailable, unavailable, empty_ok]
+
+    tracks = [db.get_track(bad_id), db.get_track(good_id)]
+    statuses = enrich_tracks_batch(db, tracks, session=session)
+
+    assert statuses[bad_id] == "error"
+    assert db.get_track(bad_id)["enrichment_status"] == "pending"
+    assert statuses[good_id] == "fallback_only"
+    assert db.get_track(good_id)["enrichment_status"] == "fallback_only"
+

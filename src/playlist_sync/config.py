@@ -27,6 +27,15 @@ STIGNORE_PATTERNS = (
 )
 
 
+def mask_secret(value: Optional[str]) -> str:
+    """Mask a secret for display (e.g. in `config` output); never log/print the raw value."""
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return "*" * len(value)
+    return value[:2] + "*" * (len(value) - 4) + value[-2:]
+
+
 def _pointer_file() -> Path:
     return Path(typer.get_app_dir(APP_NAME)) / "config.json"
 

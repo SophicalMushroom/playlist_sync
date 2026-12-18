@@ -1,4 +1,4 @@
-"""Tiered metadata enrichment pipeline: YouTube / AcoustID -> Clean -> MusicBrainz -> ID3."""
+"""Tiered metadata enrichment pipeline: YouTube / AcoustID -> Clean -> MusicBrainz -> Gemini -> ID3."""
 
 from __future__ import annotations
 
@@ -7,12 +7,15 @@ import logging
 import shutil
 import time
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import requests
 
 from playlist_sync.cleaning import (
+    ParsedMetadata,
+    alternate_interpretation,
     clean_artist_and_title,
     format_artist_tag,
     has_version_mismatch,
@@ -21,6 +24,15 @@ from playlist_sync.cleaning import (
     strip_legacy_prefix,
 )
 from playlist_sync.db import LibraryDB
+from playlist_sync.gemini import (
+    DEFAULT_CHUNK_SIZE as DEFAULT_GEMINI_CHUNK_SIZE,
+    DEFAULT_GEMINI_MODEL,
+    GeminiError,
+    GeminiMatchResult,
+    GeminiTrackInput,
+    query_gemini_batch,
+    resolve_batches,
+)
 from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import fetch_video_metadata
 
@@ -316,34 +328,85 @@ def download_cover_art(
     return None
 
 
-def enrich_track(
+def resolve_cover_art(
+    mp3_info: dict[str, Any],
+    catalog_cover_url: Optional[str],
+    yt_thumbnail_url: Optional[str],
+    *,
+    session: Optional[requests.Session] = None,
+) -> Optional[bytes]:
+    """Shared cover-art precedence rule, applied on every enrichment/review/fallback path.
+
+    Priority: (1) existing embedded artwork is kept untouched; (2) otherwise the Cover Art
+    Archive cover from a MusicBrainz/AcoustID release when available; (3) otherwise the
+    cropped square YouTube thumbnail. Returns None when nothing should be written (including
+    when existing art should be left alone).
+    """
+    if mp3_info.get("has_art"):
+        return None
+    return download_cover_art(catalog_cover_url, yt_thumbnail_url, session=session)
+
+
+@dataclass
+class _TrackContext:
+    """Everything computed for one track after tiers 1-3, before Gemini/finalization."""
+
+    track: dict[str, Any]
+    mp3_path: Path
+    mp3_info: dict[str, Any]
+    duration_sec: Optional[float]
+    parsed: ParsedMetadata
+    fallback_title: str
+    fallback_artist: str
+    raw_album: Optional[str]
+    raw_year: Optional[int]
+    yt_genres: list[str]
+    existing_genres: list[str]
+    fallback_thumb: Optional[str]
+    candidates: list[dict[str, Any]]
+    best: Optional[dict[str, Any]]
+    best_score: float
+    auto_threshold: float
+    review_threshold: float
+    yt_title: Optional[str]
+    yt_uploader: Optional[str]
+    item_id: str
+    alt_title: Optional[str] = None
+    alt_artists: Optional[list[str]] = None
+
+
+def prepare_enrichment_context(
     db: LibraryDB,
     track: dict[str, Any],
     *,
     yt_meta: Optional[dict[str, Any]] = None,
     fetch_yt_if_missing: bool = False,
     session: Optional[requests.Session] = None,
-) -> str:
-    """Run the tiered metadata enrichment pipeline for one track.
+) -> Optional[_TrackContext]:
+    """Run tiers 1-3 (source extraction, cleaning, MusicBrainz/AcoustID lookup) for one track.
 
-    Returns the resulting enrichment status:
-      'skipped_locked', 'auto_tagged', 'pending_review', or 'fallback_only'.
+    Returns None for tag-locked tracks or tracks with a missing/absent file (nothing to do).
+    May raise (e.g. a persistent MusicBrainz 503) so the caller can leave the track pending.
     """
     if track.get("tags_locked"):
-        return "skipped_locked"
-
+        return None
     rel_path = track.get("file_path")
     if not rel_path:
-        return "skipped_locked"
+        return None
     mp3_path = db.library_path / rel_path
     if not mp3_path.exists():
-        return "skipped_locked"
+        return None
 
     mp3_info = read_mp3_info(mp3_path)
     duration_sec = track.get("duration_sec") or mp3_info.get("duration_sec")
 
     # Tier 1: Extract source metadata (YouTube JSON and/or existing ID3 + filename)
-    if yt_meta is None and fetch_yt_if_missing and track.get("youtube_id"):
+    if (
+        yt_meta is None
+        and fetch_yt_if_missing
+        and not track.get("raw_yt_title")
+        and track.get("youtube_id")
+    ):
         cookies_browser = db.get_setting("cookies_browser", "firefox")
         try:
             yt_meta = fetch_video_metadata(track["youtube_id"], cookies_browser=cookies_browser)
@@ -362,7 +425,7 @@ def enrich_track(
     raw_year = (yt_meta or {}).get("release_year") or mp3_info.get("release_year")
     yt_genres = normalize_genres((yt_meta or {}).get("genres"))
     existing_genres = normalize_genres(track.get("genres") or mp3_info.get("genres"))
-    fallback_thumb = (yt_meta or {}).get("thumbnail")
+    fallback_thumb = (yt_meta or {}).get("thumbnail") or track.get("raw_yt_thumbnail")
     if duration_sec is None and yt_meta:
         duration_sec = yt_meta.get("duration")
 
@@ -370,6 +433,7 @@ def enrich_track(
     parsed = clean_artist_and_title(raw_title, known_artist=raw_artist)
     fallback_title = parsed.title
     fallback_artist = format_artist_tag(parsed.artists)
+    alt = alternate_interpretation(raw_title, raw_artist)
 
     # Tier 3: Query canonical music catalog (MusicBrainz, plus optional AcoustID)
     auto_threshold = db.get_float_setting("confidence_auto", 0.88)
@@ -392,102 +456,387 @@ def enrich_track(
     best = candidates[0] if candidates else None
     best_score = best["score"] if best else 0.0
 
-    # Tier 4: Confidence gating & ID3 write
-    if best is not None and best_score >= auto_threshold:
-        cand_parsed = clean_artist_and_title(
-            best["candidate_title"] or fallback_title,
-            known_artist=best["candidate_artist"] or fallback_artist,
-        )
-        final_title = cand_parsed.title
-        final_artist = format_artist_tag(cand_parsed.artists)
-        final_album = best.get("candidate_album") or raw_album or ""
-        final_genres = normalize_genres(
-            yt_genres + normalize_genres(best.get("candidate_genres")) + existing_genres
-        )
-        final_year = best.get("candidate_year") or raw_year
-        cover_bytes = download_cover_art(
-            best.get("cover_art_url"), fallback_thumb, session=session
-        )
-
-        write_mp3_tags(
-            mp3_path,
-            title=final_title,
-            artist=final_artist,
-            album=final_album,
-            genres=final_genres,
-            release_year=final_year,
-            cover_bytes=cover_bytes,
-            youtube_id=track.get("youtube_id"),
-            source=track.get("source"),
-            clear_blank_standard=True,
-        )
-        with db.transaction():
-            db.replace_pending_candidates(track["id"], [])
-            db.update_track(
-                track["id"],
-                title=final_title,
-                artist=final_artist or None,
-                album=final_album or None,
-                genres=final_genres,
-                release_year=final_year,
-                duration_sec=duration_sec,
-                raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
-                raw_yt_uploader=(yt_meta or {}).get("uploader") or track.get("raw_yt_uploader"),
-                enrichment_status="auto_tagged",
-                enrichment_confidence=best_score,
-            )
-        return "auto_tagged"
-
-    # Below auto threshold: apply safe fallbacks (blank unknown Artist/Album, 1:1 cropped YT art)
-    cover_bytes = None
-    if not mp3_info.get("has_art") and fallback_thumb:
-        cover_bytes = download_cover_art(None, fallback_thumb, session=session)
-    fallback_genres = normalize_genres(yt_genres + existing_genres)
-
-    write_mp3_tags(
-        mp3_path,
-        title=fallback_title,
-        artist=fallback_artist,
-        album=raw_album or "",
-        genres=fallback_genres,
-        release_year=raw_year,
-        cover_bytes=cover_bytes,
-        youtube_id=track.get("youtube_id"),
-        source=track.get("source"),
-        clear_blank_standard=True,
+    return _TrackContext(
+        track=track,
+        mp3_path=mp3_path,
+        mp3_info=mp3_info,
+        duration_sec=duration_sec,
+        parsed=parsed,
+        fallback_title=fallback_title,
+        fallback_artist=fallback_artist,
+        raw_album=raw_album,
+        raw_year=raw_year,
+        yt_genres=yt_genres,
+        existing_genres=existing_genres,
+        fallback_thumb=fallback_thumb,
+        candidates=candidates,
+        best=best,
+        best_score=best_score,
+        auto_threshold=auto_threshold,
+        review_threshold=review_threshold,
+        yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
+        yt_uploader=(yt_meta or {}).get("uploader") or track.get("raw_yt_uploader"),
+        item_id=str(track["id"]),
+        alt_title=alt.title if alt else None,
+        alt_artists=alt.artists if alt else None,
     )
 
-    if best is not None and best_score >= review_threshold:
-        with db.transaction():
-            db.replace_pending_candidates(track["id"], candidates[:3])
-            db.update_track(
-                track["id"],
-                title=fallback_title,
-                artist=fallback_artist or None,
-                album=raw_album or None,
-                genres=fallback_genres,
-                release_year=raw_year,
-                duration_sec=duration_sec,
-                raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
-                raw_yt_uploader=(yt_meta or {}).get("uploader") or track.get("raw_yt_uploader"),
-                enrichment_status="pending_review",
-                enrichment_confidence=best_score,
-            )
-        return "pending_review"
 
+def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[requests.Session] = None) -> str:
+    """Tier 4: write a high-confidence MusicBrainz/AcoustID match directly to ID3 + SQLite."""
+    best = ctx.best
+    assert best is not None
+    cand_parsed = clean_artist_and_title(
+        best["candidate_title"] or ctx.fallback_title,
+        known_artist=best["candidate_artist"] or ctx.fallback_artist,
+    )
+    final_title = cand_parsed.title
+    final_artist = format_artist_tag(cand_parsed.artists)
+    final_album = best.get("candidate_album") or ctx.raw_album or ""
+    final_genres = normalize_genres(
+        ctx.yt_genres + normalize_genres(best.get("candidate_genres")) + ctx.existing_genres
+    )
+    final_year = best.get("candidate_year") or ctx.raw_year
+    cover_bytes = resolve_cover_art(
+        ctx.mp3_info, best.get("cover_art_url"), ctx.fallback_thumb, session=session
+    )
+
+    write_mp3_tags(
+        ctx.mp3_path,
+        title=final_title,
+        artist=final_artist,
+        album=final_album,
+        genres=final_genres,
+        release_year=final_year,
+        cover_bytes=cover_bytes,
+        youtube_id=ctx.track.get("youtube_id"),
+        source=ctx.track.get("source"),
+        clear_blank_standard=True,
+    )
     with db.transaction():
-        db.replace_pending_candidates(track["id"], [])
+        db.replace_pending_candidates(ctx.track["id"], [])
         db.update_track(
-            track["id"],
-            title=fallback_title,
-            artist=fallback_artist or None,
-            album=raw_album or None,
+            ctx.track["id"],
+            title=final_title,
+            artist=final_artist or None,
+            album=final_album or None,
+            genres=final_genres,
+            release_year=final_year,
+            duration_sec=ctx.duration_sec,
+            raw_yt_title=ctx.yt_title,
+            raw_yt_uploader=ctx.yt_uploader,
+            raw_yt_thumbnail=ctx.fallback_thumb,
+            enrichment_status="auto_tagged",
+            enrichment_confidence=ctx.best_score,
+        )
+    return "auto_tagged"
+
+
+def _apply_fallback_tags(ctx: _TrackContext, *, session: Optional[requests.Session] = None) -> list[str]:
+    """Write conservative safe-fallback ID3 tags (used for both review and fallback_only)."""
+    cover_bytes = resolve_cover_art(ctx.mp3_info, None, ctx.fallback_thumb, session=session)
+    fallback_genres = normalize_genres(ctx.yt_genres + ctx.existing_genres)
+    write_mp3_tags(
+        ctx.mp3_path,
+        title=ctx.fallback_title,
+        artist=ctx.fallback_artist,
+        album=ctx.raw_album or "",
+        genres=fallback_genres,
+        release_year=ctx.raw_year,
+        cover_bytes=cover_bytes,
+        youtube_id=ctx.track.get("youtube_id"),
+        source=ctx.track.get("source"),
+        clear_blank_standard=True,
+    )
+    return fallback_genres
+
+
+def _finalize_review(
+    db: LibraryDB,
+    ctx: _TrackContext,
+    candidates_for_review: list[dict[str, Any]],
+    *,
+    confidence: Optional[float],
+    session: Optional[requests.Session] = None,
+) -> str:
+    fallback_genres = _apply_fallback_tags(ctx, session=session)
+    with db.transaction():
+        db.replace_pending_candidates(ctx.track["id"], candidates_for_review)
+        db.update_track(
+            ctx.track["id"],
+            title=ctx.fallback_title,
+            artist=ctx.fallback_artist or None,
+            album=ctx.raw_album or None,
             genres=fallback_genres,
-            release_year=raw_year,
-            duration_sec=duration_sec,
-            raw_yt_title=(yt_meta or {}).get("title") or track.get("raw_yt_title"),
-            raw_yt_uploader=(yt_meta or {}).get("uploader") or track.get("raw_yt_uploader"),
+            release_year=ctx.raw_year,
+            duration_sec=ctx.duration_sec,
+            raw_yt_title=ctx.yt_title,
+            raw_yt_uploader=ctx.yt_uploader,
+            raw_yt_thumbnail=ctx.fallback_thumb,
+            enrichment_status="pending_review",
+            enrichment_confidence=confidence,
+        )
+    return "pending_review"
+
+
+def _finalize_fallback_only(
+    db: LibraryDB, ctx: _TrackContext, *, session: Optional[requests.Session] = None
+) -> str:
+    fallback_genres = _apply_fallback_tags(ctx, session=session)
+    with db.transaction():
+        db.replace_pending_candidates(ctx.track["id"], [])
+        db.update_track(
+            ctx.track["id"],
+            title=ctx.fallback_title,
+            artist=ctx.fallback_artist or None,
+            album=ctx.raw_album or None,
+            genres=fallback_genres,
+            release_year=ctx.raw_year,
+            duration_sec=ctx.duration_sec,
+            raw_yt_title=ctx.yt_title,
+            raw_yt_uploader=ctx.yt_uploader,
+            raw_yt_thumbnail=ctx.fallback_thumb,
             enrichment_status="fallback_only",
-            enrichment_confidence=best_score if best else None,
+            enrichment_confidence=ctx.best_score if ctx.best else None,
         )
     return "fallback_only"
+
+
+def _gemini_candidate_from_result(
+    gem_result: GeminiMatchResult, model: str
+) -> dict[str, Any]:
+    return {
+        "provider": "gemini",
+        "mb_recording_id": None,
+        "mb_release_id": None,
+        "candidate_title": gem_result.title,
+        "candidate_artist": format_artist_tag(gem_result.artists),
+        "candidate_album": gem_result.album,
+        "candidate_genres": normalize_genres(gem_result.genres),
+        "candidate_year": None,
+        "candidate_duration_sec": None,
+        "cover_art_url": None,
+        "score": gem_result.confidence if gem_result.confidence is not None else 0.0,
+        "score_breakdown": {"model": model, "self_reported": True},
+    }
+
+
+def _finalize_resolution(
+    db: LibraryDB,
+    ctx: _TrackContext,
+    gem_result: Optional[GeminiMatchResult],
+    model: str,
+    *,
+    session: Optional[requests.Session] = None,
+) -> str:
+    """Resolve tier 4 for a below-auto-threshold track once any Gemini result is known.
+
+    Every valid Gemini match always goes to review (its score is self-reported/unverified
+    and never compared with catalog scores). Gemini candidates are ordered first. When Gemini
+    says not_found (or is disabled), fall back to any reviewable catalog candidate, else the
+    conservative safe fallback.
+    """
+    if gem_result is not None and gem_result.match_status == "match":
+        gemini_candidate = _gemini_candidate_from_result(gem_result, model)
+        candidates_for_review = [gemini_candidate] + ctx.candidates[:3]
+        return _finalize_review(
+            db, ctx, candidates_for_review, confidence=gemini_candidate["score"], session=session
+        )
+
+    if ctx.best is not None and ctx.best_score >= ctx.review_threshold:
+        return _finalize_review(
+            db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
+        )
+
+    return _finalize_fallback_only(db, ctx, session=session)
+
+
+def _build_gemini_input(ctx: _TrackContext) -> GeminiTrackInput:
+    return GeminiTrackInput(
+        item_id=ctx.item_id,
+        filename_basename=ctx.mp3_path.name,
+        cleaned_title=ctx.fallback_title,
+        artist_candidates=ctx.parsed.artists,
+        existing_title=ctx.track.get("title"),
+        existing_artist=ctx.track.get("artist"),
+        existing_album=ctx.track.get("album"),
+        existing_genres=ctx.existing_genres,
+        alt_title=ctx.alt_title,
+        alt_artists=ctx.alt_artists,
+    )
+
+
+def _gemini_settings(db: LibraryDB, use_gemini: bool) -> tuple[bool, str, str]:
+    api_key = db.get_setting("gemini_api_key", "") or ""
+    enabled = use_gemini and bool(api_key)
+    model = db.get_setting("gemini_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL
+    return enabled, api_key, model
+
+
+def enrich_track(
+    db: LibraryDB,
+    track: dict[str, Any],
+    *,
+    yt_meta: Optional[dict[str, Any]] = None,
+    fetch_yt_if_missing: bool = False,
+    session: Optional[requests.Session] = None,
+    use_gemini: bool = True,
+    gemini_session: Optional[requests.Session] = None,
+) -> str:
+    """Run the tiered metadata enrichment pipeline for one track.
+
+    Returns the resulting enrichment status:
+      'skipped_locked', 'auto_tagged', 'pending_review', or 'fallback_only'.
+
+    Raises on a provider error (persistent MusicBrainz 503, or an unrecoverable Gemini
+    failure) so the track is left 'pending' for retry rather than silently falling back.
+    """
+    ctx = prepare_enrichment_context(
+        db, track, yt_meta=yt_meta, fetch_yt_if_missing=fetch_yt_if_missing, session=session
+    )
+    if ctx is None:
+        return "skipped_locked"
+
+    if ctx.best_score >= ctx.auto_threshold:
+        return _finalize_auto(db, ctx, session=session)
+
+    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini)
+    if not gemini_enabled:
+        return _finalize_resolution(db, ctx, None, model, session=session)
+
+    gemini_input = _build_gemini_input(ctx)
+    gem_results = query_gemini_batch(
+        [gemini_input], api_key=api_key, model=model, session=gemini_session
+    )
+    gem_result = gem_results.get(ctx.item_id)
+    if gem_result is None:
+        raise GeminiError(f"Gemini returned no usable result for track #{track['id']}")
+    return _finalize_resolution(db, ctx, gem_result, model, session=session)
+
+
+def finalize_enrichment_contexts(
+    db: LibraryDB,
+    contexts: list[_TrackContext],
+    *,
+    use_gemini: bool = True,
+    gemini_session: Optional[requests.Session] = None,
+    gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
+    session: Optional[requests.Session] = None,
+    progress_cb: Optional[Callable[[_TrackContext, str], None]] = None,
+) -> dict[int, str]:
+    """Finalize already-prepared contexts, batching any Gemini calls for unresolved tracks.
+
+    Contexts above the auto-confidence threshold are finalized immediately (no Gemini call
+    needed). The rest are resolved together in as few Gemini requests as practical. A context
+    whose Gemini result is missing (request-level failure or per-item validation rejection)
+    is left untouched/pending (status 'error') so it is retried on the next run.
+    """
+    statuses: dict[int, str] = {}
+    unresolved: list[_TrackContext] = []
+
+    for ctx in contexts:
+        if ctx.best_score >= ctx.auto_threshold:
+            status = _finalize_auto(db, ctx, session=session)
+            statuses[ctx.track["id"]] = status
+            if progress_cb:
+                progress_cb(ctx, status)
+        else:
+            unresolved.append(ctx)
+
+    if not unresolved:
+        return statuses
+
+    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini)
+    gemini_results: dict[str, GeminiMatchResult] = {}
+    if gemini_enabled:
+        outcome = resolve_batches(
+            [_build_gemini_input(ctx) for ctx in unresolved],
+            api_key=api_key,
+            model=model,
+            chunk_size=gemini_chunk_size,
+            session=gemini_session,
+        )
+        gemini_results = outcome.results
+        for msg in outcome.errors:
+            logger.error("Gemini batch enrichment error: %s", msg)
+
+    for ctx in unresolved:
+        tid = ctx.track["id"]
+        if gemini_enabled and ctx.item_id not in gemini_results:
+            statuses[tid] = "error"
+            if progress_cb:
+                progress_cb(ctx, "error")
+            continue
+        gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
+        status = _finalize_resolution(db, ctx, gem_result, model, session=session)
+        statuses[tid] = status
+        if progress_cb:
+            progress_cb(ctx, status)
+
+    return statuses
+
+
+def enrich_tracks_batch(
+    db: LibraryDB,
+    tracks: list[dict[str, Any]],
+    *,
+    yt_meta_map: Optional[dict[int, dict[str, Any]]] = None,
+    fetch_yt_if_missing: bool = False,
+    session: Optional[requests.Session] = None,
+    use_gemini: bool = True,
+    gemini_session: Optional[requests.Session] = None,
+    gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
+    progress_cb: Optional[Callable[[dict[str, Any], str], None]] = None,
+) -> dict[int, str]:
+    """Run tiered enrichment for many tracks, batching any Gemini calls together.
+
+    Per-track preparation errors (e.g. a persistent MusicBrainz 503) are isolated: that
+    track's status becomes 'error' and preparation continues for the remaining tracks.
+    Returns {track_id: status}, where status is one of 'skipped_locked', 'auto_tagged',
+    'pending_review', 'fallback_only', or 'error'.
+    """
+    yt_meta_map = yt_meta_map or {}
+    statuses: dict[int, str] = {}
+    contexts: list[_TrackContext] = []
+    track_by_id = {t["id"]: t for t in tracks}
+
+    for track in tracks:
+        tid = track["id"]
+        try:
+            ctx = prepare_enrichment_context(
+                db,
+                track,
+                yt_meta=yt_meta_map.get(tid),
+                fetch_yt_if_missing=fetch_yt_if_missing,
+                session=session,
+            )
+        except Exception as exc:
+            logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
+            statuses[tid] = "error"
+            if progress_cb:
+                progress_cb(track, "error")
+            continue
+
+        if ctx is None:
+            statuses[tid] = "skipped_locked"
+            if progress_cb:
+                progress_cb(track, "skipped_locked")
+            continue
+        contexts.append(ctx)
+
+    def _cb(ctx: _TrackContext, status: str) -> None:
+        if progress_cb:
+            progress_cb(track_by_id[ctx.track["id"]], status)
+
+    statuses.update(
+        finalize_enrichment_contexts(
+            db,
+            contexts,
+            use_gemini=use_gemini,
+            gemini_session=gemini_session,
+            gemini_chunk_size=gemini_chunk_size,
+            session=session,
+            progress_cb=_cb if progress_cb else None,
+        )
+    )
+    return statuses

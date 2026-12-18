@@ -169,3 +169,49 @@ def test_sync_saves_progress_when_one_download_fails(
     assert db.get_by_youtube_id("yt_ok") is not None
     assert db.get_by_youtube_id("yt_bad") is None
     assert not (lib_dir / ".playlist_sync_tmp").exists()
+
+
+def test_sync_batches_gemini_calls_across_new_downloads(
+    db: LibraryDB, lib_dir: Path
+) -> None:
+    """Two new YouTube downloads in one sync run resolve via a single batched Gemini call."""
+    with db.transaction():
+        db.set_setting("gemini_api_key", "fake-key")
+
+    entries = [
+        {"id": "yt_a", "title": "Song A", "duration": 3.0, "uploader": "Ch"},
+        {"id": "yt_b", "title": "Song B", "duration": 3.0, "uploader": "Ch"},
+    ]
+
+    def _download(vid: str, staging_dir: Path, **_kwargs: Any) -> tuple[Path, dict[str, Any]]:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        out = staging_dir / f"{vid}.mp3"
+        out.write_bytes(make_mp3_bytes())
+        title = "Song A" if vid == "yt_a" else "Song B"
+        return out, {"id": vid, "title": title, "duration": 3.0}
+
+    calls: list[int] = []
+
+    def _fake_resolve_batches(items: Any, **_kwargs: Any) -> Any:
+        from playlist_sync.gemini import GeminiBatchOutcome, GeminiMatchResult
+
+        calls.append(len(items))
+        return GeminiBatchOutcome(
+            results={
+                item.item_id: GeminiMatchResult(item_id=item.item_id, match_status="not_found")
+                for item in items
+            }
+        )
+
+    with patch("playlist_sync.sync.fetch_playlist", return_value=entries), patch(
+        "playlist_sync.sync.download_audio", side_effect=_download
+    ), patch("playlist_sync.enrich.search_musicbrainz", return_value=[]), patch(
+        "playlist_sync.enrich.resolve_batches", side_effect=_fake_resolve_batches
+    ):
+        plan = prepare_sync_plan(db)
+        res = execute_sync_plan(db, plan, enrich_new=True)
+
+    assert sorted(res.added) == ["Song A.mp3", "Song B.mp3"]
+    assert calls == [2]  # both unresolved tracks were sent together in one Gemini request
+    assert db.get_by_youtube_id("yt_a")["enrichment_status"] == "fallback_only"
+    assert db.get_by_youtube_id("yt_b")["enrichment_status"] == "fallback_only"

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from playlist_sync.cleaning import (
+    alternate_interpretation,
     clean_artist_and_title,
     format_artist_tag,
     has_version_mismatch,
@@ -61,3 +62,18 @@ def test_has_version_mismatch_guards_remixes_and_live_tracks() -> None:
     assert has_version_mismatch("Rapture (Avicii Remix)", "Rapture") is True
     assert has_version_mismatch("Rapture (Avicii Remix)", "Rapture (Extended Remix)") is False
     assert has_version_mismatch("Aria (Live)", "Aria") is True
+
+
+def test_alternate_interpretation_swaps_ambiguous_artist_title_order() -> None:
+    alt = alternate_interpretation("Popcorn - Fisher Price")
+    assert alt is not None
+    assert alt.title == "Popcorn"
+    assert alt.artists == ["Fisher Price"]
+
+
+def test_alternate_interpretation_returns_none_when_artist_known() -> None:
+    assert alternate_interpretation("Popcorn - Fisher Price", known_artist="Gershon Kingsley") is None
+
+
+def test_alternate_interpretation_returns_none_without_a_separator() -> None:
+    assert alternate_interpretation("Just A Title") is None

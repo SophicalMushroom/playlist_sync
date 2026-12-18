@@ -20,7 +20,7 @@ from playlist_sync.cleaning import (
 )
 from playlist_sync.config import TEMP_DIRNAME, ensure_stignore
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import enrich_track
+from playlist_sync.enrich import finalize_enrichment_contexts, prepare_enrichment_context
 from playlist_sync.playlist import compute_ordered_track_ids, refresh_anchors, write_m3u8
 from playlist_sync.tagging import read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import cleanup_staging_artifacts, download_audio, fetch_playlist
@@ -232,12 +232,14 @@ def execute_sync_plan(
     plan: SyncPlan,
     *,
     enrich_new: bool = True,
+    use_gemini: bool = True,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> SyncResult:
     """Apply a computed SyncPlan incrementally to disk and SQLite."""
     started_at = datetime.now().isoformat(timespec="seconds")
     today = date.today().isoformat()
     result = SyncResult()
+    enrichment_contexts: list[Any] = []
 
     ensure_stignore(db.library_path)
     cookies_browser = db.get_setting("cookies_browser", "firefox")
@@ -339,9 +341,9 @@ def execute_sync_plan(
                 track_row = db.get_track(track_id)
                 if track_row:
                     try:
-                        status = enrich_track(db, track_row)
-                        if status == "pending_review":
-                            result.pending_review_count += 1
+                        ctx = prepare_enrichment_context(db, track_row)
+                        if ctx is not None:
+                            enrichment_contexts.append(ctx)
                     except Exception as exc:
                         logger.warning("Enrichment failed for adopted file '%s': %s", path.name, exc)
 
@@ -386,6 +388,7 @@ def execute_sync_plan(
                         duration_sec=dur,
                         raw_yt_title=yt_meta.get("title") or display_title,
                         raw_yt_uploader=yt_meta.get("uploader"),
+                        raw_yt_thumbnail=yt_meta.get("thumbnail"),
                         genres=yt_meta.get("genres"),
                         enrichment_status="pending",
                         added_date=today,
@@ -402,9 +405,9 @@ def execute_sync_plan(
                     track_row = db.get_track(track_id)
                     if track_row:
                         try:
-                            status = enrich_track(db, track_row, yt_meta=yt_meta)
-                            if status == "pending_review":
-                                result.pending_review_count += 1
+                            ctx = prepare_enrichment_context(db, track_row, yt_meta=yt_meta)
+                            if ctx is not None:
+                                enrichment_contexts.append(ctx)
                         except Exception as exc:
                             logger.warning("Enrichment failed for %s: %s", vid, exc)
 
@@ -414,6 +417,15 @@ def execute_sync_plan(
                 msg = f"{display_title} (https://youtu.be/{vid}): {exc}"
                 logger.error("Download error: %s", msg)
                 result.errors.append(msg)
+
+        # Resolve all newly adopted/downloaded tracks together, batching any Gemini calls
+        if enrichment_contexts:
+            statuses = finalize_enrichment_contexts(
+                db, enrichment_contexts, use_gemini=use_gemini
+            )
+            result.pending_review_count += sum(
+                1 for s in statuses.values() if s == "pending_review"
+            )
 
     finally:
         # Clean staging directory if empty

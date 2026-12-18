@@ -328,3 +328,40 @@ def clean_artist_and_title(
         version_qualifiers=qualifiers,
         artist_inferred=artist_inferred,
     )
+
+
+def alternate_interpretation(
+    raw_title: str, known_artist: Optional[str] = None
+) -> Optional[ParsedMetadata]:
+    """Return the swapped 'Title - Artist' reading when a separator makes the order ambiguous.
+
+    Only applicable when no artist is already known from source metadata (otherwise
+    clean_artist_and_title's split is not a guess). Returns None when there is no
+    ambiguous separator to swap.
+    """
+    if known_artist and known_artist.strip():
+        return None
+
+    title_work = strip_video_noise(raw_title)
+    sep = _SPLIT_ARTIST_SEP_RE.search(title_work)
+    if not sep:
+        return None
+    left = title_work[: sep.start()].strip()
+    right = title_work[sep.end() :].strip()
+    if not left or not right:
+        return None
+
+    # Swap the halves: treat the right side as the artist instead of the left.
+    right_clean, right_guests = extract_featured_artists(right)
+    left_clean, left_guests = extract_featured_artists(left)
+    swapped_title = strip_video_noise(left_clean)
+    swapped_artists = _dedupe_artists([right_clean] + right_guests + left_guests)
+    if not swapped_title:
+        return None
+
+    return ParsedMetadata(
+        title=swapped_title,
+        artists=swapped_artists,
+        version_qualifiers=extract_version_qualifiers(swapped_title),
+        artist_inferred=True,
+    )
