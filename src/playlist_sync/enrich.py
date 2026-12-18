@@ -23,7 +23,7 @@ from playlist_sync.cleaning import (
     normalize_for_matching,
     strip_legacy_prefix,
 )
-from playlist_sync.db import LibraryDB
+from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
 from playlist_sync.gemini import (
     DEFAULT_CHUNK_SIZE as DEFAULT_GEMINI_CHUNK_SIZE,
     DEFAULT_GEMINI_MODEL,
@@ -160,9 +160,12 @@ def search_musicbrainz(
     duration_sec: Optional[float],
     *,
     duration_tolerance: float = DEFAULT_DURATION_TOLERANCE_SEC,
+    max_attempts: int = DEFAULT_MUSICBRAINZ_ATTEMPTS,
     session: Optional[requests.Session] = None,
 ) -> list[dict[str, Any]]:
     """Query MusicBrainz recording search and return scored candidates sorted descending."""
+    if max_attempts < 1:
+        raise ValueError("MusicBrainz attempts must be at least 1")
     if not title.strip():
         return []
 
@@ -176,7 +179,7 @@ def search_musicbrainz(
     url = f"{MB_BASE_URL}/recording/?query={urllib.parse.quote(lucene_query)}&fmt=json&limit=8"
     sess = session or requests.Session()
 
-    for attempt in range(4):
+    for attempt in range(max_attempts):
         _mb_limiter.wait()
         try:
             resp = sess.get(url, headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"}, timeout=12)
@@ -186,9 +189,9 @@ def search_musicbrainz(
 
         if resp.status_code != 503:
             break
-        if attempt == 3:
+        if attempt == max_attempts - 1:
             raise requests.HTTPError(
-                f"MusicBrainz returned HTTP 503 after retries for '{title}'; try again later",
+                f"MusicBrainz returned HTTP 503 after {max_attempts} attempt(s) for '{title}'; try again later",
                 response=resp,
             )
         delay = 2 ** (attempt + 1)
@@ -440,12 +443,15 @@ def prepare_enrichment_context(
     review_threshold = db.get_float_setting("confidence_review", 0.60)
     dur_tol = db.get_float_setting("duration_tolerance_sec", DEFAULT_DURATION_TOLERANCE_SEC)
     acoustid_key = db.get_setting("acoustid_api_key", "") or ""
+    raw_mb_attempts = db.get_setting("musicbrainz_attempts")
+    mb_attempts = int(raw_mb_attempts) if raw_mb_attempts is not None else DEFAULT_MUSICBRAINZ_ATTEMPTS
 
     candidates = search_musicbrainz(
         parsed.title,
         parsed.artists,
         duration_sec,
         duration_tolerance=dur_tol,
+        max_attempts=mb_attempts,
         session=session,
     )
     if (not candidates or candidates[0]["score"] < auto_threshold) and acoustid_key:

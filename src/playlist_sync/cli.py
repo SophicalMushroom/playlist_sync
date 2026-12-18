@@ -32,7 +32,7 @@ from playlist_sync.config import (
     resolve_library_path,
     save_default_library,
 )
-from playlist_sync.db import LibraryDB
+from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
 from playlist_sync.enrich import enrich_tracks_batch, resolve_cover_art
 from playlist_sync.export import execute_export_plan, prepare_export_plan
 from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
@@ -1079,6 +1079,10 @@ def config(
     acoustid_key: Optional[str] = typer.Option(None, "--acoustid-key", help="Optional AcoustID API key for audio fingerprinting."),
     confidence_auto: Optional[float] = typer.Option(None, "--confidence-auto", help="Minimum score (0-1) to auto-tag."),
     confidence_review: Optional[float] = typer.Option(None, "--confidence-review", help="Minimum score (0-1) to queue for review."),
+    musicbrainz_attempts: Optional[int] = typer.Option(
+        None, "--musicbrainz-attempts", min=1,
+        help="Maximum MusicBrainz requests per search, including retries on HTTP 503 (default: 1).",
+    ),
     gemini_key: Optional[str] = typer.Option(
         None, "--gemini-key", help="Set the Gemini API key enabling optional fallback enrichment (stored as plaintext)."
     ),
@@ -1105,6 +1109,8 @@ def config(
                 db.set_setting("confidence_auto", str(confidence_auto))
             if confidence_review is not None:
                 db.set_setting("confidence_review", str(confidence_review))
+            if musicbrainz_attempts is not None:
+                db.set_setting("musicbrainz_attempts", str(musicbrainz_attempts))
             if gemini_key is not None:
                 db.set_setting("gemini_api_key", gemini_key)
             if clear_gemini_key:
@@ -1117,7 +1123,9 @@ def config(
         table = Table(title="Library Settings", box=box.SIMPLE)
         table.add_column("Key", style="cyan")
         table.add_column("Value")
-        for k, v in db.get_all_settings().items():
+        settings = db.get_all_settings()
+        settings.setdefault("musicbrainz_attempts", str(DEFAULT_MUSICBRAINZ_ATTEMPTS))
+        for k, v in sorted(settings.items()):
             display_value = mask_secret(v) if k == "gemini_api_key" else v
             table.add_row(k, display_value)
         console.print(table)

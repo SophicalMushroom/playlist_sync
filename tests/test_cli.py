@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Callable
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from typer.testing import CliRunner
 
@@ -20,6 +20,47 @@ def test_cli_version() -> None:
     res = runner.invoke(app, ["--version"])
     assert res.exit_code == 0, res.output
     assert res.output.strip() == f"playlist-sync {__version__}"
+
+
+def test_cli_config_musicbrainz_attempts_applies_to_enrichment(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    make_mp3(lib_dir / "Song.mp3")
+    with db.transaction():
+        db.conn.execute("DELETE FROM settings WHERE key = 'musicbrainz_attempts'")
+        db.insert_track(
+            youtube_id=None, file_path="Song.mp3", source="manual", status="active", position=1,
+        )
+
+    args = ["--library", str(lib_dir), "config"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "musicbrainz_attempts" in result.output
+
+    result = runner.invoke(app, args + ["--musicbrainz-attempts", "3"])
+    assert result.exit_code == 0, result.output
+    with LibraryDB.open(lib_dir) as reopened:
+        assert reopened.get_setting("musicbrainz_attempts") == "3"
+
+    result = runner.invoke(app, args + ["--musicbrainz-attempts", "0"])
+    assert result.exit_code != 0
+    with LibraryDB.open(lib_dir) as reopened:
+        assert reopened.get_setting("musicbrainz_attempts") == "3"
+
+    unavailable = MagicMock(status_code=503)
+    success = MagicMock(status_code=200)
+    success.json.return_value = {"recordings": []}
+    session = MagicMock()
+    session.get.side_effect = [unavailable, unavailable, success]
+    with patch("playlist_sync.enrich.requests.Session", return_value=session), patch(
+        "playlist_sync.enrich._mb_limiter.wait"
+    ), patch("playlist_sync.enrich.time.sleep"):
+        result = runner.invoke(app, ["--library", str(lib_dir), "enrich", "--no-gemini"])
+
+    assert result.exit_code == 0, result.output
+    assert session.get.call_count == 3
+    with LibraryDB.open(lib_dir) as reopened:
+        assert reopened.list_tracks()[0]["enrichment_status"] == "fallback_only"
 
 
 def test_cli_init_add_move_tag_list_remove_restore_doctor(

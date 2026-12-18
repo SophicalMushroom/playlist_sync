@@ -14,6 +14,7 @@ from playlist_sync.config import DB_FILENAME
 from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 
 SCHEMA_VERSION = "2"
+DEFAULT_MUSICBRAINZ_ATTEMPTS = 1
 
 DEFAULT_SETTINGS = {
     "schema_version": SCHEMA_VERSION,
@@ -22,6 +23,7 @@ DEFAULT_SETTINGS = {
     "confidence_auto": "0.88",
     "confidence_review": "0.60",
     "duration_tolerance_sec": "60.0",
+    "musicbrainz_attempts": str(DEFAULT_MUSICBRAINZ_ATTEMPTS),
     "gemini_api_key": "",
     "gemini_model": DEFAULT_GEMINI_MODEL,
 }

@@ -74,16 +74,17 @@ def test_musicbrainz_retries_503_before_returning_matches(monkeypatch: pytest.Mo
     session = MagicMock()
     session.get.side_effect = [unavailable, unavailable, success]
 
-    candidates = search_musicbrainz("Song", [], None, session=session)
+    candidates = search_musicbrainz("Song", [], None, max_attempts=3, session=session)
 
     assert candidates[0]["candidate_title"] == "Song"
     assert session.get.call_count == limiter.call_count == 3
     assert [call.args[0] for call in sleep.call_args_list] == [2, 4]
 
 
+@pytest.mark.parametrize("legacy_library", [False, True])
 def test_musicbrainz_persistent_503_leaves_track_pending(
     db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, legacy_library: bool,
 ) -> None:
     make_mp3(lib_dir / "Song.mp3", frames=120)
     with db.transaction():
@@ -91,6 +92,8 @@ def test_musicbrainz_persistent_503_leaves_track_pending(
             youtube_id=None, file_path="Song.mp3", source="manual",
             status="active", position=1,
         )
+        if legacy_library:
+            db.conn.execute("DELETE FROM settings WHERE key = 'musicbrainz_attempts'")
     track = db.get_track(tid)
     assert track is not None
     monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
@@ -101,7 +104,7 @@ def test_musicbrainz_persistent_503_leaves_track_pending(
     with pytest.raises(requests.HTTPError, match="MusicBrainz.*503"):
         enrich_track(db, track, session=session)
 
-    assert session.get.call_count == 4
+    assert session.get.call_count == 1
     assert db.get_track(tid)["enrichment_status"] == "pending"
 
 
@@ -112,6 +115,11 @@ def test_musicbrainz_does_not_retry_other_http_errors(monkeypatch: pytest.Monkey
 
     assert search_musicbrainz("Song", [], None, session=session) == []
     assert session.get.call_count == 1
+
+
+def test_musicbrainz_rejects_invalid_attempts() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        search_musicbrainz("Song", [], None, max_attempts=0)
 
 
 def test_enrich_auto_tags_high_confidence_match(
@@ -519,8 +527,7 @@ def test_enrich_tracks_batch_isolates_prep_errors_from_other_tracks(
     empty_ok = MagicMock(status_code=200)
     empty_ok.json.return_value = {"recordings": []}
     session = MagicMock()
-    # "Bad" exhausts all 4 retries (persistent 503); "Good" then succeeds on its first attempt.
-    session.get.side_effect = [unavailable, unavailable, unavailable, unavailable, empty_ok]
+    session.get.side_effect = [unavailable, empty_ok]
 
     tracks = [db.get_track(bad_id), db.get_track(good_id)]
     statuses = enrich_tracks_batch(db, tracks, session=session)
