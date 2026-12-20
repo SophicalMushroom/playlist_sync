@@ -21,6 +21,7 @@ from playlist_sync.cleaning import (
     format_artist_tag,
     normalize_genres,
     sanitize_filename,
+    sanitize_metadata_text,
     unique_filename,
 )
 from playlist_sync.config import (
@@ -509,14 +510,16 @@ def review(ctx: typer.Context) -> None:
 
             if choice.isdigit() and 1 <= int(choice) <= len(cands):
                 cand = cands[int(choice) - 1]
-                parsed = clean_artist_and_title(
-                    cand.get("candidate_title") or track.get("title") or "",
-                    known_artist=cand.get("candidate_artist"),
-                )
-                final_title = parsed.title or track.get("title") or ""
-                final_artist = format_artist_tag(parsed.artists) or track.get("artist") or ""
+                final_title = sanitize_metadata_text(
+                    cand.get("candidate_title") or track.get("title") or ""
+                ) or (track.get("title") or "")
+                final_artist = sanitize_metadata_text(
+                    cand.get("candidate_artist") or track.get("artist") or ""
+                ) or (track.get("artist") or "")
                 # Merge unknown/missing candidate fields with current tags rather than clearing them.
-                final_album = cand.get("candidate_album") or track.get("album") or ""
+                final_album = sanitize_metadata_text(
+                    cand.get("candidate_album") or track.get("album") or ""
+                )
                 final_genres = normalize_genres(
                     (track.get("genres") or []) + (cand.get("candidate_genres") or [])
                 )

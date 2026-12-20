@@ -21,6 +21,7 @@ from playlist_sync.cleaning import (
     has_version_mismatch,
     normalize_genres,
     normalize_for_matching,
+    sanitize_metadata_text,
     strip_legacy_prefix,
 )
 from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
@@ -327,14 +328,17 @@ def lookup_acoustid(
     for match_score, recording_id, rec_title, rec_artist in results:
         if not rec_title:
             continue
-        parsed = clean_artist_and_title(rec_title, known_artist=rec_artist)
+        clean_title = sanitize_metadata_text(rec_title)
+        if not clean_title:
+            continue
+        clean_artist = sanitize_metadata_text(rec_artist or "")
         candidates.append(
             {
                 "provider": "acoustid",
                 "mb_recording_id": recording_id,
                 "mb_release_id": None,
-                "candidate_title": parsed.title,
-                "candidate_artist": format_artist_tag(parsed.artists),
+                "candidate_title": clean_title,
+                "candidate_artist": clean_artist,
                 "candidate_album": None,
                 "candidate_genres": [],
                 "candidate_year": None,
@@ -576,13 +580,9 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
     """Tier 4: write a high-confidence MusicBrainz/AcoustID match directly to ID3 + SQLite."""
     best = ctx.best
     assert best is not None
-    cand_parsed = clean_artist_and_title(
-        best["candidate_title"] or ctx.fallback_title,
-        known_artist=best["candidate_artist"] or ctx.fallback_artist,
-    )
-    final_title = cand_parsed.title
-    final_artist = format_artist_tag(cand_parsed.artists)
-    final_album = best.get("candidate_album") or ctx.raw_album or ""
+    final_title = sanitize_metadata_text(best["candidate_title"] or ctx.fallback_title)
+    final_artist = sanitize_metadata_text(best["candidate_artist"] or ctx.fallback_artist)
+    final_album = sanitize_metadata_text(best.get("candidate_album") or ctx.raw_album or "")
     final_genres = normalize_genres(
         ctx.yt_genres + normalize_genres(best.get("candidate_genres")) + ctx.existing_genres
     )

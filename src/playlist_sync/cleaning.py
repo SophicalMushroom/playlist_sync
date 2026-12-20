@@ -117,6 +117,18 @@ def sanitize_filename(text: str) -> str:
     return text or "untitled"
 
 
+def sanitize_metadata_text(text: str) -> str:
+    """Remove only problematic control characters and normalize whitespace.
+
+    Use this for metadata returned by enrichment sources (MusicBrainz, AcoustID,
+    Gemini) so canonical titles and artist strings are not altered or stripped.
+    """
+    if not text:
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", text)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def strip_legacy_prefix(stem: str) -> str:
     """Remove a legacy numeric prefix such as '00042 - Song' -> 'Song'."""
     match = _LEGACY_PREFIX_RE.match(stem)
