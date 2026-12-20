@@ -23,7 +23,7 @@ import requests
 logger = logging.getLogger("playlist_sync.gemini")
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL = "gemini-4-helium"
 DEFAULT_CHUNK_SIZE = 50
 MAX_RETRIES = 5
 REQUEST_TIMEOUT_SEC = 90
