@@ -778,11 +778,13 @@ def review(ctx: typer.Context) -> None:
                 )
                 console.print(
                     f"  [cyan][{c_idx}][/cyan] [dim]Title:[/dim] [bold]{cand.get('candidate_title') or '?'}[/bold] "
-                    f"[dim]| Artist:[/dim] {cand.get('candidate_artist') or '?'}  "
-                    f"[dim]| Provider: {provider_label} "
-                    f"| Album: {cand.get('candidate_album') or '-'} "
+                    f"[dim]| Artist:[/dim] {cand.get('candidate_artist') or '?'} "
+                    f"[dim]| Album: {cand.get('candidate_album') or '-'} "
                     f"| Genres: {', '.join(cand.get('candidate_genres') or []) or '-'} "
-                    f"({cand.get('candidate_year') or '-'}) | Dur: {cdur_str} | {score_label}[/dim]"
+                    f"| Year: {cand.get('candidate_year') or '-'} "
+                    f"| Provider: {provider_label} "
+                    f"| {score_label} "
+                    f"| Dur: {cdur_str}[/dim]"
                 )
 
             console.print(

@@ -180,8 +180,12 @@ def test_cli_review_accepts_candidate_and_notifies(
     assert "need metadata review" in res.output
 
     with patch("playlist_sync.cli.resolve_cover_art", return_value=None):
-        res = runner.invoke(app, ["review"], input="1\n")
+        res = runner.invoke(app, ["review"], input="1\n", env={"COLUMNS": "220"})
     assert res.exit_code == 0, res.output
+    assert (
+        "[1] Title: Uncertain Song | Artist: True Artist | Album: True Album | Genres: Pop "
+        "| Year: 2020 | Provider: musicbrainz | Score: 0.75 | Dur: 0:03"
+    ) in " ".join(res.output.split())
 
     with LibraryDB.open(lib) as db:
         t = db.get_by_youtube_id("yt_rev")
@@ -351,8 +355,12 @@ def test_cli_review_accept_merges_unknown_gemini_fields_with_current_tags(
             )
 
     with patch("playlist_sync.cli.resolve_cover_art", return_value=None):
-        res = runner.invoke(app, ["review"], input="1\n")
+        res = runner.invoke(app, ["review"], input="1\n", env={"COLUMNS": "220"})
     assert res.exit_code == 0, res.output
+    assert (
+        "[1] Title: Real Title | Artist: Real Artist | Album: - | Genres: Pop "
+        "| Year: - | Provider: gemini | Score: 0.40 (unverified) | Dur: ?"
+    ) in " ".join(res.output.split())
 
     with LibraryDB.open(lib) as db:
         t = db.get_by_youtube_id("yt_gem")
@@ -451,13 +459,15 @@ def test_cli_review_displays_acoustid_plus_mb_and_passes_fallback_cover(
             )
 
     with patch("playlist_sync.cli.resolve_cover_art", return_value=None) as cover_mock:
-        res = runner.invoke(app, ["review"], input="1\n")
+        res = runner.invoke(app, ["review"], input="1\n", env={"COLUMNS": "220"})
 
     assert res.exit_code == 0, res.output
-    assert "acoustid+musicbrainz" in res.output
-    assert "Canonical Album" in res.output
-    assert "Electronic" in res.output
-    assert "2019" in res.output
+    out = " ".join(res.output.split())
+    assert (
+        "[1] Title: Canonical Song | Artist: Canonical Artist | Album: Canonical Album "
+        "| Genres: Electronic | Year: 2019 | Provider: acoustid+musicbrainz "
+        "| Score: 0.78 | Dur: 3:30"
+    ) in out
     assert cover_mock.call_args.kwargs["fallback_catalog_cover_url"] == rg_cover
     with LibraryDB.open(lib) as db:
         t = db.get_by_youtube_id("yt_ac")

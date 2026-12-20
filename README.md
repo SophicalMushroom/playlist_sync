@@ -38,7 +38,7 @@ If any new tracks receive uncertain MusicBrainz matches, `playlist-sync` notifie
 playlist-sync review
 ```
 
-Shows each flagged track alongside its candidate matches — MusicBrainz/AcoustID first by score, then any Gemini match (always listed, with its self-reported score marked `(unverified)` since it is never directly compared with catalog scores) — with title, artist, album, genres, duration comparison, and provider/confidence score. You can:
+Shows each flagged track alongside its candidate matches — MusicBrainz/AcoustID first by score, then any Gemini match (always listed, with its self-reported score marked `(unverified)` since it is never directly compared with catalog scores) — with title, artist, album, genres, year, provider, confidence score, and duration comparison. You can:
 - Enter `1` / `2` / `3` to accept a candidate and lock tags (unknown fields a candidate doesn't supply are merged with — not cleared from — the track's current tags; existing embedded artwork and year are preserved)
 - Press `e` to edit Title / Artist / Album manually and lock tags
 - Press `k` to keep the current fallback tags and lock them
