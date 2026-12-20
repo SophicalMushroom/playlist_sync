@@ -118,6 +118,8 @@ class GeminiBatchOutcome:
 
     results: dict[str, GeminiMatchResult] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    failed_item_ids: set[str] = field(default_factory=set)
+    circuit_open: bool = False
 
 
 def chunk_items(
@@ -200,17 +202,20 @@ def _post_with_retries(
             continue
 
         if resp.status_code in (429, 503):
+            body_snippet = (resp.text or "").strip().replace("\n", " ")[:300]
             if attempt >= max_retries:
+                detail = f": {body_snippet}" if body_snippet else ""
                 raise GeminiError(
-                    f"Gemini API returned HTTP {resp.status_code} after {max_retries} retries"
+                    f"Gemini API returned HTTP {resp.status_code} after {max_retries} retries{detail}"
                 )
             delay = _retry_delay(attempt, resp.headers.get("Retry-After"))
             logger.warning(
-                "Gemini API returned HTTP %s; retrying in %.1fs (attempt %d/%d)",
+                "Gemini API returned HTTP %s; retrying in %.1fs (attempt %d/%d)%s",
                 resp.status_code,
                 delay,
                 attempt + 1,
                 max_retries,
+                f" — {body_snippet}" if body_snippet else "",
             )
             time.sleep(delay)
             continue
@@ -369,17 +374,40 @@ def resolve_batches(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     session: Optional[requests.Session] = None,
     max_retries: int = MAX_RETRIES,
+    max_consecutive_errors: Optional[int] = None,
 ) -> GeminiBatchOutcome:
-    """Chunk *items* and resolve each chunk, isolating per-chunk provider failures."""
+    """Chunk *items* and resolve each chunk, isolating per-chunk provider failures.
+
+    When *max_consecutive_errors* is set, stops issuing further requests after that many
+    consecutive chunk failures and marks all remaining items in ``failed_item_ids`` with
+    ``circuit_open = True``.
+    """
     outcome = GeminiBatchOutcome()
-    for chunk in chunk_items(items, chunk_size):
+    consecutive_errors = 0
+    chunks = chunk_items(items, chunk_size)
+    for idx, chunk in enumerate(chunks):
         try:
             outcome.results.update(
                 query_gemini_batch(
                     chunk, api_key=api_key, model=model, session=session, max_retries=max_retries
                 )
             )
+            consecutive_errors = 0
         except GeminiError as exc:
             logger.error("Gemini batch of %d track(s) failed: %s", len(chunk), exc)
             outcome.errors.append(str(exc))
+            outcome.failed_item_ids.update(item.item_id for item in chunk)
+            consecutive_errors += 1
+            if max_consecutive_errors is not None and consecutive_errors >= max_consecutive_errors:
+                outcome.circuit_open = True
+                for remaining in chunks[idx + 1 :]:
+                    outcome.failed_item_ids.update(item.item_id for item in remaining)
+                if idx + 1 < len(chunks):
+                    logger.warning(
+                        "Gemini circuit breaker opened after %d consecutive failed batch(es); "
+                        "skipping %d remaining batch(es) in this run",
+                        consecutive_errors,
+                        len(chunks) - idx - 1,
+                    )
+                break
     return outcome

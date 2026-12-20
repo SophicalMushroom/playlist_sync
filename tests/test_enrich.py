@@ -104,8 +104,10 @@ def test_musicbrainz_persistent_503_leaves_track_pending(
     status = enrich_track(db, track, session=session)
 
     assert session.get.call_count == 1
-    assert status == "fallback_only"
-    assert db.get_track(tid)["enrichment_status"] == "fallback_only"
+    assert status == "fallback_retry"
+    updated = db.get_track(tid)
+    assert updated["enrichment_status"] == "fallback_retry"
+    assert "503" in (updated["enrichment_error"] or "")
 
 
 def test_musicbrainz_does_not_retry_other_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -402,8 +404,10 @@ def test_enrich_track_gemini_provider_error_leaves_track_pending(
 
     status = enrich_track(db, track, session=_no_mb_session())
 
-    assert status == "fallback_only"
-    assert db.get_track(tid)["enrichment_status"] == "fallback_only"
+    assert status == "fallback_retry"
+    updated = db.get_track(tid)
+    assert updated["enrichment_status"] == "fallback_retry"
+    assert "quota exceeded" in (updated["enrichment_error"] or "")
 
 
 def test_enrich_track_disabled_gemini_ignores_key(
@@ -532,8 +536,118 @@ def test_enrich_tracks_batch_isolates_prep_errors_from_other_tracks(
     tracks = [db.get_track(bad_id), db.get_track(good_id)]
     statuses = enrich_tracks_batch(db, tracks, session=session)
 
-    assert statuses[bad_id] == "fallback_only"
-    assert db.get_track(bad_id)["enrichment_status"] == "fallback_only"
+    assert statuses[bad_id] == "fallback_retry"
+    assert db.get_track(bad_id)["enrichment_status"] == "fallback_retry"
+    assert "503" in (db.get_track(bad_id)["enrichment_error"] or "")
     assert statuses[good_id] == "fallback_only"
     assert db.get_track(good_id)["enrichment_status"] == "fallback_only"
+    assert db.get_track(good_id)["enrichment_error"] is None
+
+
+def test_enrich_tracks_batch_opens_musicbrainz_circuit_breaker(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    track_ids = []
+    for i in range(5):
+        make_mp3(lib_dir / f"Down{i}.mp3", frames=120)
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=None, file_path=f"Down{i}.mp3", source="manual",
+                status="active", position=i + 1,
+            )
+            track_ids.append(tid)
+
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", lambda _s: None)
+    session = MagicMock()
+    session.get.return_value = MagicMock(status_code=503)
+
+    tracks = [db.get_track(tid) for tid in track_ids]
+    statuses = enrich_tracks_batch(db, tracks, session=session, use_gemini=False)
+
+    # Breaker trips after 3 consecutive failures, so tracks 4 and 5 never hit MusicBrainz
+    assert session.get.call_count == 3
+    assert all(statuses[tid] == "fallback_retry" for tid in track_ids)
+    assert "circuit breaker" in (db.get_track(track_ids[-1])["enrichment_error"] or "").lower()
+
+
+def test_enrich_tracks_batch_chunks_and_opens_gemini_circuit_breaker(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    track_ids = []
+    for i in range(4):
+        make_mp3(lib_dir / f"GemChunk{i}.mp3", frames=120)
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=f"ytc{i}", file_path=f"GemChunk{i}.mp3", source="youtube",
+                status="active", position=i + 1,
+            )
+            track_ids.append(tid)
+    with db.transaction():
+        db.set_setting("gemini_api_key", "fake-key")
+
+    gemini_calls: list[list[str]] = []
+
+    def _failing_resolve(items: Any, **_kwargs: Any) -> GeminiBatchOutcome:
+        ids = [i.item_id for i in items]
+        gemini_calls.append(ids)
+        return GeminiBatchOutcome(
+            errors=["HTTP 429 quota exceeded"],
+            failed_item_ids=set(ids),
+            circuit_open=True,
+        )
+
+    monkeypatch.setattr("playlist_sync.enrich.resolve_batches", _failing_resolve)
+
+    seen_events: list[tuple[int, str]] = []
+    tracks = [db.get_track(tid) for tid in track_ids]
+    statuses = enrich_tracks_batch(
+        db,
+        tracks,
+        session=_no_mb_session(),
+        gemini_chunk_size=2,
+        progress_cb=lambda t, s: seen_events.append((t["id"], s)),
+    )
+
+    # Chunk 1 fails and trips the breaker; chunk 2 skips Gemini completely
+    assert len(gemini_calls) == 1
+    assert len(seen_events) == 4
+    assert all(statuses[tid] == "fallback_retry" for tid in track_ids)
+    assert "circuit breaker" in (db.get_track(track_ids[-1])["enrichment_error"] or "").lower()
+
+
+def test_fallback_write_preserves_existing_id3_tags(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    mp3_path = make_mp3(lib_dir / "NoSeparator.mp3", frames=120)
+    write_mp3_tags(
+        mp3_path,
+        artist="Existing Artist",
+        album="Existing Album",
+        genres=["Indie"],
+        release_year=2018,
+    )
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="NoSeparator.mp3", source="manual",
+            status="active", position=1,
+        )
+
+    status = enrich_track(db, db.get_track(tid), offline=True)
+    assert status == "fallback_retry"
+
+    info = read_mp3_info(mp3_path)
+    assert info["title"] == "NoSeparator"
+    assert info["artist"] == "Existing Artist"
+    assert info["album"] == "Existing Album"
+    assert info["genres"] == ["Indie"]
+    assert info["release_year"] == 2018
+    updated = db.get_track(tid)
+    assert updated["artist"] == "Existing Artist"
+    assert updated["album"] == "Existing Album"
 

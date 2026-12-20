@@ -376,11 +376,19 @@ def enrich(
     no_gemini: bool = typer.Option(
         False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
     ),
+    offline: bool = typer.Option(
+        False, "--offline", "--fallback-only",
+        help="Skip online lookups (MusicBrainz/AcoustID/Gemini) and apply local/YouTube fallback tags marked for later retry.",
+    ),
 ) -> None:
     """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks."""
     with _open_db(ctx) as db:
         tracks = db.list_tracks(statuses=("active", "orphaned"))
-        target_statuses = {"pending", "fallback_only"} if recheck_fallbacks else {"pending"}
+        target_statuses = (
+            {"pending", "fallback_retry", "fallback_only"}
+            if recheck_fallbacks
+            else {"pending", "fallback_retry"}
+        )
         queue = [
             t for t in tracks
             if not t.get("tags_locked") and t.get("enrichment_status") in target_statuses
@@ -394,7 +402,14 @@ def enrich(
             return
 
         console.print(f"Enriching [bold]{len(queue)}[/bold] track(s)… (Ctrl+C anytime to stop safely)")
-        counts = {"auto_tagged": 0, "pending_review": 0, "fallback_only": 0, "error": 0, "skipped_locked": 0}
+        counts = {
+            "auto_tagged": 0,
+            "pending_review": 0,
+            "fallback_only": 0,
+            "fallback_retry": 0,
+            "error": 0,
+            "skipped_locked": 0,
+        }
         seen = 0
 
         def _progress(track: dict[str, Any], status: str) -> None:
@@ -406,6 +421,7 @@ def enrich(
                 "auto_tagged": "[green]auto[/green]",
                 "pending_review": "[yellow]review[/yellow]",
                 "fallback_only": "[dim]fallback[/dim]",
+                "fallback_retry": "[yellow]retry[/yellow]",
                 "error": "[red]error[/red]",
                 "skipped_locked": "[dim]locked[/dim]",
             }.get(status, status)
@@ -417,6 +433,7 @@ def enrich(
                 queue,
                 fetch_yt_if_missing=fetch_youtube,
                 use_gemini=not no_gemini,
+                offline=offline,
                 progress_cb=_progress,
             )
         except KeyboardInterrupt:
@@ -427,6 +444,7 @@ def enrich(
             f"\nDone: [green]{counts['auto_tagged']} auto-tagged[/green], "
             f"[yellow]{counts['pending_review']} pending review[/yellow], "
             f"{counts['fallback_only']} fallback-only, "
+            f"[yellow]{counts['fallback_retry']} fallback (retry later)[/yellow], "
             f"[red]{counts['error']} error(s)[/red]."
         )
         _notify_pending_reviews(db)
@@ -978,6 +996,9 @@ def status(ctx: typer.Context) -> None:
             "SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
 
+        pending_line = f"[bold]Pending Enrich:[/bold] {stats['pending_enrich']}"
+        if stats.get("fallback_retry", 0) > 0:
+            pending_line += f" [yellow](+{stats['fallback_retry']} fallback retry)[/yellow]"
         lines = [
             f"[bold]Library Path :[/bold] {db.library_path}",
             f"[bold]Playlist URL :[/bold] {settings.get('playlist_url', '-')}",
@@ -989,7 +1010,7 @@ def status(ctx: typer.Context) -> None:
                 f"[yellow]{stats['orphaned']} orphaned[/yellow], "
                 f"[dim]{stats['removed']} removed[/dim])"
             ),
-            f"[bold]Pending Enrich:[/bold] {stats['pending_enrich']}",
+            pending_line,
         ]
         if last_run:
             lines.append(

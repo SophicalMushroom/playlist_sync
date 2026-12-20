@@ -350,3 +350,42 @@ def test_cli_review_accept_merges_unknown_gemini_fields_with_current_tags(
     tags = read_mp3_info(lib / "Gemini Song.mp3")
     assert tags["album"] == "Kept Album"
 
+
+def test_cli_enrich_offline_marks_fallback_retry_and_next_enrich_retries_it(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLOFF", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Offline Track.mp3")
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            db.insert_track(
+                youtube_id=None, file_path="Offline Track.mp3", source="manual",
+                status="active", position=1,
+            )
+
+    with patch("playlist_sync.enrich.search_musicbrainz") as mb_mock:
+        res = runner.invoke(app, ["enrich", "--offline"])
+    assert res.exit_code == 0, res.output
+    mb_mock.assert_not_called()
+    assert "1 fallback (retry later)" in " ".join(res.output.split())
+    assert read_mp3_info(lib / "Offline Track.mp3")["title"] == "Offline Track"
+    with LibraryDB.open(lib) as db:
+        assert db.list_tracks()[0]["enrichment_status"] == "fallback_retry"
+
+    res_status = runner.invoke(app, ["status"])
+    assert res_status.exit_code == 0, res_status.output
+    assert "fallback retry" in res_status.output
+
+    with patch("playlist_sync.enrich.search_musicbrainz", return_value=[]):
+        res_online = runner.invoke(app, ["enrich", "--no-gemini"])
+    assert res_online.exit_code == 0, res_online.output
+    assert "1 fallback-only" in res_online.output
+    with LibraryDB.open(lib) as db:
+        t = db.list_tracks()[0]
+        assert t["enrichment_status"] == "fallback_only"
+        assert t["enrichment_error"] is None
+

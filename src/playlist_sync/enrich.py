@@ -7,7 +7,7 @@ import logging
 import shutil
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -60,9 +60,45 @@ class RateLimiter:
 
 _mb_limiter = RateLimiter(1.1)
 
+MB_CIRCUIT_BREAKER_THRESHOLD = 3
+GEMINI_CIRCUIT_BREAKER_THRESHOLD = 1
+
 DEFAULT_DURATION_TOLERANCE_SEC = 60.0
 # Score lost when the duration gap reaches the tolerance; scales linearly from 0
 DURATION_PENALTY_MAX = 0.25
+
+
+@dataclass
+class _CircuitBreaker:
+    """Tracks consecutive transient provider failures within a single enrichment run."""
+
+    name: str
+    threshold: int
+    consecutive_failures: int = 0
+    last_error: Optional[str] = None
+    _forced_open: bool = False
+
+    @property
+    def is_open(self) -> bool:
+        return self._forced_open or (
+            self.threshold > 0 and self.consecutive_failures >= self.threshold
+        )
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+        self.last_error = None
+        self._forced_open = False
+
+    def record_failure(self, error: str) -> bool:
+        """Record a failure and return True if this call just tripped the breaker."""
+        was_open = self.is_open
+        self.consecutive_failures += 1
+        self.last_error = error
+        return not was_open and self.is_open
+
+    def trip(self, error: str) -> None:
+        self.last_error = error
+        self._forced_open = True
 
 
 def score_candidate(
@@ -185,7 +221,7 @@ def search_musicbrainz(
             resp = sess.get(url, headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"}, timeout=12)
         except requests.RequestException as exc:
             logger.warning("MusicBrainz request error for '%s': %s", title, exc)
-            return []
+            raise
 
         if resp.status_code != 503:
             break
@@ -198,14 +234,19 @@ def search_musicbrainz(
         logger.warning("MusicBrainz returned HTTP 503 for '%s'; retrying in %s seconds", title, delay)
         time.sleep(delay)
 
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise requests.HTTPError(
+            f"MusicBrainz returned HTTP {resp.status_code} for '{title}'; try again later",
+            response=resp,
+        )
     if resp.status_code != 200:
         logger.warning("MusicBrainz returned HTTP %s for '%s'", resp.status_code, title)
         return []
     try:
         payload = resp.json()
     except ValueError as exc:
-        logger.warning("MusicBrainz request error for '%s': %s", title, exc)
-        return []
+        logger.warning("MusicBrainz JSON error for '%s': %s", title, exc)
+        raise
 
     candidates: list[dict[str, Any]] = []
     for rec in payload.get("recordings") or []:
@@ -376,6 +417,7 @@ class _TrackContext:
     item_id: str
     alt_title: Optional[str] = None
     alt_artists: Optional[list[str]] = None
+    provider_errors: list[str] = field(default_factory=list)
 
 
 def prepare_enrichment_context(
@@ -385,11 +427,14 @@ def prepare_enrichment_context(
     yt_meta: Optional[dict[str, Any]] = None,
     fetch_yt_if_missing: bool = False,
     session: Optional[requests.Session] = None,
+    mb_breaker: Optional[_CircuitBreaker] = None,
+    offline: bool = False,
 ) -> Optional[_TrackContext]:
     """Run tiers 1-3 (source extraction, cleaning, MusicBrainz/AcoustID lookup) for one track.
 
     Returns None for tag-locked tracks or tracks with a missing/absent file (nothing to do).
-    May raise (e.g. a persistent MusicBrainz 503) so the caller can leave the track pending.
+    Records transient MusicBrainz/AcoustID errors in ``ctx.provider_errors`` so callers can
+    still apply safe fallback tags immediately while marking the track ``fallback_retry``.
     """
     if track.get("tags_locked"):
         return None
@@ -446,25 +491,43 @@ def prepare_enrichment_context(
     raw_mb_attempts = db.get_setting("musicbrainz_attempts")
     mb_attempts = int(raw_mb_attempts) if raw_mb_attempts is not None else DEFAULT_MUSICBRAINZ_ATTEMPTS
 
-    try:
-        candidates = search_musicbrainz(
-            parsed.title,
-            parsed.artists,
-            duration_sec,
-            duration_tolerance=dur_tol,
-            max_attempts=mb_attempts,
-            session=session,
-        )
-    except Exception as exc:
-        logger.warning(
-            "MusicBrainz lookup failed for track #%s ('%s'): %s; continuing to next tier",
-            track["id"],
-            parsed.title,
-            exc,
-        )
-        candidates = []
+    candidates: list[dict[str, Any]] = []
+    provider_errors: list[str] = []
 
-    if (not candidates or candidates[0]["score"] < auto_threshold) and acoustid_key:
+    if offline:
+        provider_errors.append("Offline mode: online lookups skipped")
+    elif mb_breaker is not None and mb_breaker.is_open:
+        reason = mb_breaker.last_error or "circuit breaker open"
+        provider_errors.append(f"MusicBrainz skipped (circuit breaker open: {reason})")
+    else:
+        try:
+            candidates = search_musicbrainz(
+                parsed.title,
+                parsed.artists,
+                duration_sec,
+                duration_tolerance=dur_tol,
+                max_attempts=mb_attempts,
+                session=session,
+            )
+            if mb_breaker is not None:
+                mb_breaker.record_success()
+        except Exception as exc:
+            msg = str(exc)
+            logger.warning(
+                "MusicBrainz lookup failed for track #%s ('%s'): %s; continuing to next tier",
+                track["id"],
+                parsed.title,
+                msg,
+            )
+            provider_errors.append(f"MusicBrainz: {msg}")
+            if mb_breaker is not None and mb_breaker.record_failure(msg):
+                logger.warning(
+                    "MusicBrainz circuit breaker opened after %d consecutive failures; "
+                    "skipping MusicBrainz for remaining tracks in this run",
+                    mb_breaker.threshold,
+                )
+
+    if not offline and (not candidates or candidates[0]["score"] < auto_threshold) and acoustid_key:
         try:
             fp_cands = lookup_acoustid(mp3_path, acoustid_key, duration_sec=duration_sec)
         except Exception as exc:
@@ -474,6 +537,7 @@ def prepare_enrichment_context(
                 parsed.title,
                 exc,
             )
+            provider_errors.append(f"AcoustID: {exc}")
             fp_cands = []
         if fp_cands:
             candidates = sorted(candidates + fp_cands, key=lambda c: c["score"], reverse=True)
@@ -504,6 +568,7 @@ def prepare_enrichment_context(
         item_id=str(track["id"]),
         alt_title=alt.title if alt else None,
         alt_artists=alt.artists if alt else None,
+        provider_errors=provider_errors,
     )
 
 
@@ -553,12 +618,13 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
             raw_yt_thumbnail=ctx.fallback_thumb,
             enrichment_status="auto_tagged",
             enrichment_confidence=ctx.best_score,
+            enrichment_error=None,
         )
     return "auto_tagged"
 
 
 def _apply_fallback_tags(ctx: _TrackContext, *, session: Optional[requests.Session] = None) -> list[str]:
-    """Write conservative safe-fallback ID3 tags (used for both review and fallback_only)."""
+    """Write conservative safe-fallback ID3 tags without wiping existing populated fields."""
     cover_bytes = resolve_cover_art(ctx.mp3_info, None, ctx.fallback_thumb, session=session)
     fallback_genres = normalize_genres(ctx.yt_genres + ctx.existing_genres)
     write_mp3_tags(
@@ -571,7 +637,7 @@ def _apply_fallback_tags(ctx: _TrackContext, *, session: Optional[requests.Sessi
         cover_bytes=cover_bytes,
         youtube_id=ctx.track.get("youtube_id"),
         source=ctx.track.get("source"),
-        clear_blank_standard=True,
+        clear_blank_standard=False,
     )
     return fallback_genres
 
@@ -585,12 +651,13 @@ def _finalize_review(
     session: Optional[requests.Session] = None,
 ) -> str:
     fallback_genres = _apply_fallback_tags(ctx, session=session)
+    saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
     with db.transaction():
         db.replace_pending_candidates(ctx.track["id"], candidates_for_review)
         db.update_track(
             ctx.track["id"],
             title=ctx.fallback_title,
-            artist=ctx.fallback_artist or None,
+            artist=saved_artist,
             album=ctx.raw_album or None,
             genres=fallback_genres,
             release_year=ctx.raw_year,
@@ -600,20 +667,27 @@ def _finalize_review(
             raw_yt_thumbnail=ctx.fallback_thumb,
             enrichment_status="pending_review",
             enrichment_confidence=confidence,
+            enrichment_error=None,
         )
     return "pending_review"
 
 
 def _finalize_fallback_only(
-    db: LibraryDB, ctx: _TrackContext, *, session: Optional[requests.Session] = None
+    db: LibraryDB,
+    ctx: _TrackContext,
+    *,
+    retryable_error: Optional[str] = None,
+    session: Optional[requests.Session] = None,
 ) -> str:
     fallback_genres = _apply_fallback_tags(ctx, session=session)
+    saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
+    status = "fallback_retry" if retryable_error else "fallback_only"
     with db.transaction():
         db.replace_pending_candidates(ctx.track["id"], [])
         db.update_track(
             ctx.track["id"],
             title=ctx.fallback_title,
-            artist=ctx.fallback_artist or None,
+            artist=saved_artist,
             album=ctx.raw_album or None,
             genres=fallback_genres,
             release_year=ctx.raw_year,
@@ -621,10 +695,11 @@ def _finalize_fallback_only(
             raw_yt_title=ctx.yt_title,
             raw_yt_uploader=ctx.yt_uploader,
             raw_yt_thumbnail=ctx.fallback_thumb,
-            enrichment_status="fallback_only",
+            enrichment_status=status,
             enrichment_confidence=ctx.best_score if ctx.best else None,
+            enrichment_error=retryable_error,
         )
-    return "fallback_only"
+    return status
 
 
 def _gemini_candidate_from_result(
@@ -652,14 +727,16 @@ def _finalize_resolution(
     gem_result: Optional[GeminiMatchResult],
     model: str,
     *,
+    gemini_error: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> str:
     """Resolve tier 4 for a below-auto-threshold track once any Gemini result is known.
 
     Every valid Gemini match always goes to review (its score is self-reported/unverified
     and never compared with catalog scores). Gemini candidates are ordered first. When Gemini
-    says not_found (or is disabled), fall back to any reviewable catalog candidate, else the
-    conservative safe fallback.
+    says not_found (or is disabled), fall back to any reviewable catalog candidate, else write
+    safe fallback tags — marked ``fallback_retry`` if any enabled provider errored, or
+    ``fallback_only`` if all enabled providers returned a clean miss.
     """
     if gem_result is not None and gem_result.match_status == "match":
         gemini_candidate = _gemini_candidate_from_result(gem_result, model)
@@ -673,7 +750,13 @@ def _finalize_resolution(
             db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
         )
 
-    return _finalize_fallback_only(db, ctx, session=session)
+    errors = list(ctx.provider_errors)
+    if gemini_error:
+        errors.append(gemini_error)
+    retryable_error = "; ".join(errors)[:500] if errors else None
+    return _finalize_fallback_only(
+        db, ctx, retryable_error=retryable_error, session=session
+    )
 
 
 def _build_gemini_input(ctx: _TrackContext) -> GeminiTrackInput:
@@ -707,17 +790,23 @@ def enrich_track(
     session: Optional[requests.Session] = None,
     use_gemini: bool = True,
     gemini_session: Optional[requests.Session] = None,
+    offline: bool = False,
 ) -> str:
     """Run the tiered metadata enrichment pipeline for one track.
 
     Returns the resulting enrichment status:
-      'skipped_locked', 'auto_tagged', 'pending_review', or 'fallback_only'.
+      'skipped_locked', 'auto_tagged', 'pending_review', 'fallback_only', or 'fallback_retry'.
 
-    Raises on a provider error (persistent MusicBrainz 503, or an unrecoverable Gemini
-    failure) so the track is left 'pending' for retry rather than silently falling back.
+    Transient provider errors still apply conservative fallback tags immediately while
+    marking the track ``fallback_retry`` so future ``enrich`` runs retry it automatically.
     """
     ctx = prepare_enrichment_context(
-        db, track, yt_meta=yt_meta, fetch_yt_if_missing=fetch_yt_if_missing, session=session
+        db,
+        track,
+        yt_meta=yt_meta,
+        fetch_yt_if_missing=fetch_yt_if_missing,
+        session=session,
+        offline=offline,
     )
     if ctx is None:
         return "skipped_locked"
@@ -725,29 +814,34 @@ def enrich_track(
     if ctx.best_score >= ctx.auto_threshold:
         return _finalize_auto(db, ctx, session=session)
 
-    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini)
+    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     if not gemini_enabled:
         return _finalize_resolution(db, ctx, None, model, session=session)
 
     gemini_input = _build_gemini_input(ctx)
     gem_result: Optional[GeminiMatchResult] = None
+    gem_error: Optional[str] = None
     try:
         gem_results = query_gemini_batch(
             [gemini_input], api_key=api_key, model=model, session=gemini_session
         )
         gem_result = gem_results.get(ctx.item_id)
         if gem_result is None:
+            gem_error = "Gemini returned no usable result"
             logger.warning(
                 "Gemini returned no usable result for track #%s; continuing to next tier",
                 track["id"],
             )
     except Exception as exc:
+        gem_error = f"Gemini: {exc}"
         logger.warning(
             "Gemini lookup failed for track #%s: %s; continuing to next tier",
             track["id"],
             exc,
         )
-    return _finalize_resolution(db, ctx, gem_result, model, session=session)
+    return _finalize_resolution(
+        db, ctx, gem_result, model, gemini_error=gem_error, session=session
+    )
 
 
 def finalize_enrichment_contexts(
@@ -757,15 +851,18 @@ def finalize_enrichment_contexts(
     use_gemini: bool = True,
     gemini_session: Optional[requests.Session] = None,
     gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
+    gemini_breaker: Optional[_CircuitBreaker] = None,
     session: Optional[requests.Session] = None,
+    offline: bool = False,
     progress_cb: Optional[Callable[[_TrackContext, str], None]] = None,
 ) -> dict[int, str]:
     """Finalize already-prepared contexts, batching any Gemini calls for unresolved tracks.
 
     Contexts above the auto-confidence threshold are finalized immediately (no Gemini call
-    needed). The rest are resolved together in as few Gemini requests as practical. A context
-    whose Gemini result is missing (request-level failure or per-item validation rejection)
-    is left untouched/pending (status 'error') so it is retried on the next run.
+    needed). Remaining tracks are resolved together in Gemini request batches (respecting
+    *gemini_breaker* when supplied). Tracks with no auto/review match still receive safe
+    fallback tags immediately, marked ``fallback_retry`` if any enabled provider errored or
+    ``fallback_only`` when all enabled providers returned a clean miss.
     """
     statuses: dict[int, str] = {}
     unresolved: list[_TrackContext] = []
@@ -782,29 +879,51 @@ def finalize_enrichment_contexts(
     if not unresolved:
         return statuses
 
-    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini)
+    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     gemini_results: dict[str, GeminiMatchResult] = {}
+    failed_item_ids: set[str] = set()
+    batch_error_summary: Optional[str] = None
+
     if gemini_enabled:
-        outcome = resolve_batches(
-            [_build_gemini_input(ctx) for ctx in unresolved],
-            api_key=api_key,
-            model=model,
-            chunk_size=gemini_chunk_size,
-            session=gemini_session,
-        )
-        gemini_results = outcome.results
-        for msg in outcome.errors:
-            logger.error("Gemini batch enrichment error: %s", msg)
+        if gemini_breaker is not None and gemini_breaker.is_open:
+            reason = gemini_breaker.last_error or "circuit breaker open"
+            batch_error_summary = f"Gemini skipped (circuit breaker open: {reason})"
+            failed_item_ids.update(ctx.item_id for ctx in unresolved)
+        else:
+            max_consec = gemini_breaker.threshold if gemini_breaker is not None else None
+            outcome = resolve_batches(
+                [_build_gemini_input(ctx) for ctx in unresolved],
+                api_key=api_key,
+                model=model,
+                chunk_size=gemini_chunk_size,
+                session=gemini_session,
+                max_consecutive_errors=max_consec,
+            )
+            gemini_results = outcome.results
+            failed_item_ids = outcome.failed_item_ids
+            for msg in outcome.errors:
+                logger.error("Gemini batch enrichment error: %s", msg)
+            if outcome.errors:
+                batch_error_summary = f"Gemini: {outcome.errors[-1]}"
+            if outcome.circuit_open and gemini_breaker is not None:
+                gemini_breaker.trip(outcome.errors[-1] if outcome.errors else "Gemini batch failed")
 
     for ctx in unresolved:
         tid = ctx.track["id"]
         gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
+        gem_error: Optional[str] = None
         if gemini_enabled and gem_result is None:
+            if ctx.item_id in failed_item_ids and batch_error_summary:
+                gem_error = batch_error_summary
+            else:
+                gem_error = "Gemini returned no usable result"
             logger.warning(
                 "Gemini returned no usable result for track #%s; continuing to next tier",
                 tid,
             )
-        status = _finalize_resolution(db, ctx, gem_result, model, session=session)
+        status = _finalize_resolution(
+            db, ctx, gem_result, model, gemini_error=gem_error, session=session
+        )
         statuses[tid] = status
         if progress_cb:
             progress_cb(ctx, status)
@@ -822,57 +941,72 @@ def enrich_tracks_batch(
     use_gemini: bool = True,
     gemini_session: Optional[requests.Session] = None,
     gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
+    offline: bool = False,
     progress_cb: Optional[Callable[[dict[str, Any], str], None]] = None,
 ) -> dict[int, str]:
-    """Run tiered enrichment for many tracks, batching any Gemini calls together.
+    """Run tiered enrichment in chunks, persisting each chunk immediately.
 
-    Per-track preparation errors (e.g. a persistent MusicBrainz 503) are isolated: that
-    track's status becomes 'error' and preparation continues for the remaining tracks.
+    Processes tracks in chunks of *gemini_chunk_size* so interrupting with Ctrl+C preserves
+    all completed chunks. Maintains run-level circuit breakers for MusicBrainz and Gemini
+    so outages fail fast into safe ``fallback_retry`` tags instead of hammering failing APIs.
     Returns {track_id: status}, where status is one of 'skipped_locked', 'auto_tagged',
-    'pending_review', 'fallback_only', or 'error'.
+    'pending_review', 'fallback_only', 'fallback_retry', or 'error'.
     """
     yt_meta_map = yt_meta_map or {}
     statuses: dict[int, str] = {}
-    contexts: list[_TrackContext] = []
     track_by_id = {t["id"]: t for t in tracks}
+    chunk_size = max(1, gemini_chunk_size)
 
-    for track in tracks:
-        tid = track["id"]
-        try:
-            ctx = prepare_enrichment_context(
-                db,
-                track,
-                yt_meta=yt_meta_map.get(tid),
-                fetch_yt_if_missing=fetch_yt_if_missing,
-                session=session,
-            )
-        except Exception as exc:
-            logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
-            statuses[tid] = "error"
-            if progress_cb:
-                progress_cb(track, "error")
-            continue
-
-        if ctx is None:
-            statuses[tid] = "skipped_locked"
-            if progress_cb:
-                progress_cb(track, "skipped_locked")
-            continue
-        contexts.append(ctx)
+    mb_breaker = _CircuitBreaker("MusicBrainz", MB_CIRCUIT_BREAKER_THRESHOLD)
+    gemini_breaker = _CircuitBreaker("Gemini", GEMINI_CIRCUIT_BREAKER_THRESHOLD)
 
     def _cb(ctx: _TrackContext, status: str) -> None:
         if progress_cb:
             progress_cb(track_by_id[ctx.track["id"]], status)
 
-    statuses.update(
-        finalize_enrichment_contexts(
-            db,
-            contexts,
-            use_gemini=use_gemini,
-            gemini_session=gemini_session,
-            gemini_chunk_size=gemini_chunk_size,
-            session=session,
-            progress_cb=_cb if progress_cb else None,
-        )
-    )
+    for start in range(0, len(tracks), chunk_size):
+        chunk = tracks[start : start + chunk_size]
+        contexts: list[_TrackContext] = []
+
+        for track in chunk:
+            tid = track["id"]
+            try:
+                ctx = prepare_enrichment_context(
+                    db,
+                    track,
+                    yt_meta=yt_meta_map.get(tid),
+                    fetch_yt_if_missing=fetch_yt_if_missing,
+                    session=session,
+                    mb_breaker=mb_breaker,
+                    offline=offline,
+                )
+            except Exception as exc:
+                logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
+                statuses[tid] = "error"
+                if progress_cb:
+                    progress_cb(track, "error")
+                continue
+
+            if ctx is None:
+                statuses[tid] = "skipped_locked"
+                if progress_cb:
+                    progress_cb(track, "skipped_locked")
+                continue
+            contexts.append(ctx)
+
+        if contexts:
+            statuses.update(
+                finalize_enrichment_contexts(
+                    db,
+                    contexts,
+                    use_gemini=use_gemini,
+                    gemini_session=gemini_session,
+                    gemini_chunk_size=gemini_chunk_size,
+                    gemini_breaker=gemini_breaker,
+                    session=session,
+                    offline=offline,
+                    progress_cb=_cb if progress_cb else None,
+                )
+            )
+
     return statuses

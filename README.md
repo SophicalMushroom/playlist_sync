@@ -258,7 +258,7 @@ Because SQLite stores relative paths and `Playlist.m3u8` uses `/` separators, ev
 
 ### Database schema updates
 
-Opening a library (any command) automatically applies any pending SQLite schema migration in a single transaction — it rolls back entirely on failure, is safe to re-run, and a `.playlist_sync.db.pre-v2.bak` backup of the database file is created before the first such migration runs. No manual steps or confirmation are required.
+Opening a library (any command) automatically applies any pending SQLite schema migration in a single transaction — it rolls back entirely on failure, is safe to re-run, and creates a backup (`.playlist_sync.db.pre-v2.bak`, `.playlist_sync.db.pre-v3.bak`) before each migration runs. Schema v3 adds the `fallback_retry` enrichment status and an `enrichment_error` column. No manual steps or confirmation are required.
 
 ---
 
@@ -309,22 +309,43 @@ Run this from the project directory; `--extra dev` ensures pytest is installed.
 
 ## How Metadata Enrichment Works
 
-Locked tracks are always skipped so curated metadata is preserved. For unlocked tracks, enrichment follows a simple tiered flow (if any tier fails or errors, a warning is logged and enrichment moves on to the next tier):
+Locked tracks are always skipped so curated metadata is preserved. For unlocked tracks, `enrich` processes the queue in chunks (default **50 tracks**, matching Gemini's batch size), saving results to ID3 and SQLite after each chunk so pressing `Ctrl+C` preserves all completed chunks.
+
+Within each chunk, enrichment follows a tiered flow (if any provider fails or errors, a warning is logged and enrichment continues to the next tier):
 
 ```text
-YouTube metadata / existing MP3 tags
+YouTube metadata / existing MP3 tags (filename stem only as a last resort)
   -> clean title & artist
   -> MusicBrainz search (+ Cover Art Archive)
-       ├── High confidence        -> apply tags automatically
-       ├── Uncertain              -> queue for user review via `playlist-sync review`
+       ├── High confidence        -> auto_tagged (apply catalog tags immediately)
+       ├── Uncertain              -> pending_review (safe fallback tags; queued for `review`)
        └── No hit / error         -> optional AcoustID audio fingerprint
                                        (requires `fpcalc`, `fingerprint` extra, & API key)
-                                       └── still unresolved / error -> optional Gemini fallback (queued for review)
-                                                                    -> otherwise / on error keep safe fallback tags
+                                       └── still unresolved / error -> optional Gemini fallback (queued for `review`)
+                                                                    -> otherwise apply safe fallback tags (never wipes existing fields):
+                                                                         ├── All enabled providers returned no match -> fallback_only
+                                                                         └── Any enabled provider errored / --offline -> fallback_retry
 ```
 
+- **Non-destructive fallback tags:** Whenever a track falls back to YouTube/existing metadata (or the filename stem when no metadata is available), `playlist-sync` writes safe tags immediately with `clear_blank_standard=False`, so existing `artist`, `album`, `genres`, or `release_year` tags are never erased by blank fallback values.
+- **`fallback_retry` vs `fallback_only`:** Tracks where MusicBrainz, AcoustID, or Gemini errored (e.g., HTTP `503`/`429`, network error, or open circuit breaker) are tagged with safe fallbacks *and* marked `fallback_retry` (with the reason saved in `enrichment_error`). The next `playlist-sync enrich` retries both `pending` and `fallback_retry` tracks automatically, and `playlist-sync status` displays retryable counts when present. Tracks where every enabled provider responded cleanly with no match are marked `fallback_only` and are only rechecked when you pass `--recheck-fallbacks`.
+- **Circuit breakers:** To avoid hammering an overloaded or rate-limited API, MusicBrainz opens a run-level circuit breaker after **3 consecutive** transient failures (`503`, `429`, `5xx`, network/JSON error), and Gemini opens its breaker after **1 failed batch** (once its retries are exhausted). Remaining tracks in the run skip the open provider and fall back to `fallback_retry`.
 - **Cover art priority** (same on every path): keep existing embedded art -> Cover Art Archive release cover -> cropped square YouTube thumbnail -> skip if none.
-- **MusicBrainz 503 / rate limits:** By default, each search makes one attempt; on a 503 (or any other tier failure), a warning is logged and enrichment continues to the next tier (AcoustID / Gemini / safe fallback). Run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database). To retry tracks previously marked fallback-only, run `playlist-sync enrich --recheck-fallbacks`.
+- **MusicBrainz 503 / rate limits:** By default, each search makes one attempt; run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database).
+
+Common `enrich` options:
+
+```bash
+# Default: process pending and fallback_retry tracks in Ctrl+C-safe chunks
+playlist-sync enrich
+
+# Skip all online lookups (MusicBrainz/AcoustID/Gemini), apply local/YouTube/filename
+# fallback tags immediately, and mark tracks fallback_retry for a later online run
+playlist-sync enrich --offline          # alias: --fallback-only
+
+# Also re-check tracks previously marked fallback_only
+playlist-sync enrich --recheck-fallbacks
+```
 
 ### Optional Gemini fallback enrichment
 
@@ -348,7 +369,7 @@ playlist-sync add song.mp3 --no-gemini
 
 Notes:
 - The key is stored as **plaintext** in the library's `.playlist_sync.db`; it is masked in `playlist-sync config` output and never written to logs or error messages, but anyone who can read/copy/back up the database file can read it. Treat library backups accordingly.
-- `sync`, `enrich`, and multi-file `add` batch every unresolved track in the run into as few Gemini requests as practical (a request holds up to ~50 tracks) to stay well under the free tier's per-minute request limit.
+- `sync`, `enrich`, and multi-file `add` batch unresolved tracks in each chunk into Gemini requests of up to ~50 tracks to stay well under the free tier's per-minute request limit. If a batch exhausts its retries (e.g. HTTP `429`/`503`), the Gemini circuit breaker opens for the rest of the run — skipping remaining batches and marking those unresolved tracks `fallback_retry` instead of repeatedly retrying.
 - Only the filename, a cleaned title/artist guess, and existing tags are sent — never the full file path, a YouTube URL, the raw uploader name, or audio. Gemini is asked to answer purely from its own knowledge (no web browsing/search grounding) and to say so when it doesn't recognize a song rather than guessing.
 - Every Gemini match is queued for review like any other uncertain match — its confidence is self-reported by the model and is never compared with MusicBrainz/AcoustID scores. Gemini candidates are listed first in `playlist-sync review` and labeled `(unverified)`.
 - `gemini-4-helium` is currently free of charge on the Gemini API free tier and supports structured JSON output (verified against https://ai.google.dev/gemini-api/docs/pricing and https://ai.google.dev/gemini-api/docs/rate-limits at the time of writing). Google's free tier terms may permit using submitted content to improve their products, and free-tier eligibility is not a guarantee you won't be billed — check your Google Cloud project's billing and quota settings. Model names, pricing, and rate limits can change over time; `playlist-sync` cannot enforce or verify your Google billing configuration for you.

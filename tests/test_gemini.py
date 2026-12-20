@@ -138,4 +138,30 @@ def test_resolve_batches_isolates_chunk_failures(monkeypatch: pytest.MonkeyPatch
 
     assert "1" not in outcome.results
     assert outcome.results["2"].match_status == "not_found"
+    assert outcome.failed_item_ids == {"1"}
+    assert outcome.circuit_open is False
+    assert len(outcome.errors) == 1
+
+
+def test_resolve_batches_circuit_breaker_stops_after_consecutive_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.gemini.time.sleep", lambda _s: None)
+    session = MagicMock()
+    session.post.return_value = MagicMock(status_code=503, headers={}, text="unavailable")
+
+    items = [_make_input("1"), _make_input("2"), _make_input("3")]
+    outcome = resolve_batches(
+        items,
+        api_key="k",
+        chunk_size=1,
+        session=session,
+        max_retries=1,
+        max_consecutive_errors=1,
+    )
+
+    assert session.post.call_count == 2  # only chunk 1 (initial + 1 retry)
+    assert outcome.circuit_open is True
+    assert outcome.failed_item_ids == {"1", "2", "3"}
+    assert outcome.results == {}
     assert len(outcome.errors) == 1

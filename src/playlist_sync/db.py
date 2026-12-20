@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 from playlist_sync.config import DB_FILENAME
 from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_MUSICBRAINZ_ATTEMPTS = 1
 
 DEFAULT_SETTINGS = {
@@ -53,9 +53,11 @@ CREATE TABLE IF NOT EXISTS tracks (
     raw_yt_thumbnail      TEXT,
     enrichment_status     TEXT NOT NULL DEFAULT 'pending'
                           CHECK (enrichment_status IN (
-                              'pending', 'auto_tagged', 'pending_review', 'reviewed', 'fallback_only'
+                              'pending', 'auto_tagged', 'pending_review', 'reviewed',
+                              'fallback_only', 'fallback_retry'
                           )),
     enrichment_confidence REAL,
+    enrichment_error      TEXT,
     tags_locked           INTEGER NOT NULL DEFAULT 0,
     added_date            TEXT NOT NULL,
     orphaned_at           TEXT,
@@ -158,6 +160,8 @@ class LibraryDB:
         current = int(self.get_setting("schema_version", "1") or "1")
         if current < 2:
             self._migrate_v1_to_v2()
+        if current < 3:
+            self._migrate_v2_to_v3()
 
     def _migrate_v1_to_v2(self) -> None:
         """Rebuild enrichment_candidates to allow provider='gemini' and add raw_yt_thumbnail.
@@ -245,6 +249,102 @@ class LibraryDB:
                 "INSERT INTO settings (key, value) VALUES ('gemini_model', ?) "
                 "ON CONFLICT(key) DO NOTHING;",
                 (DEFAULT_GEMINI_MODEL,),
+            )
+            self.conn.execute("COMMIT;")
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.isolation_level = prev_isolation
+
+    def _migrate_v2_to_v3(self) -> None:
+        """Rebuild tracks to allow enrichment_status='fallback_retry' and add enrichment_error.
+
+        Backs up the database file before migrating, runs the DDL rebuild in a single
+        transaction (rolling back entirely on any failure so the library stays at schema
+        version 2), and is idempotent (skipped once schema_version >= 3).
+        """
+        backup_path = self.db_path.with_name(self.db_path.name + ".pre-v3.bak")
+        if not backup_path.exists():
+            self.conn.commit()
+            shutil.copy2(self.db_path, backup_path)
+
+        prev_isolation = self.conn.isolation_level
+        self.conn.isolation_level = None  # Take manual control of the transaction for DDL.
+        self.conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            self.conn.execute("BEGIN;")
+            self.conn.execute(
+                """
+                CREATE TABLE tracks_new (
+                    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                    youtube_id            TEXT UNIQUE,
+                    file_path             TEXT UNIQUE,
+                    source                TEXT NOT NULL CHECK (source IN ('youtube', 'manual')),
+                    status                TEXT NOT NULL CHECK (status IN ('active', 'orphaned', 'removed')),
+                    position              INTEGER,
+                    anchor_youtube_id     TEXT,
+                    title                 TEXT,
+                    artist                TEXT,
+                    album                 TEXT,
+                    genres                TEXT NOT NULL DEFAULT '[]',
+                    release_year          INTEGER,
+                    duration_sec          REAL,
+                    raw_yt_title          TEXT,
+                    raw_yt_uploader       TEXT,
+                    raw_yt_thumbnail      TEXT,
+                    enrichment_status     TEXT NOT NULL DEFAULT 'pending'
+                                          CHECK (enrichment_status IN (
+                                              'pending', 'auto_tagged', 'pending_review', 'reviewed',
+                                              'fallback_only', 'fallback_retry'
+                                          )),
+                    enrichment_confidence REAL,
+                    enrichment_error      TEXT,
+                    tags_locked           INTEGER NOT NULL DEFAULT 0,
+                    added_date            TEXT NOT NULL,
+                    orphaned_at           TEXT,
+                    removed_at            TEXT,
+                    last_seen_at          TEXT
+                );
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO tracks_new (
+                    id, youtube_id, file_path, source, status, position, anchor_youtube_id,
+                    title, artist, album, genres, release_year, duration_sec,
+                    raw_yt_title, raw_yt_uploader, raw_yt_thumbnail,
+                    enrichment_status, enrichment_confidence, tags_locked,
+                    added_date, orphaned_at, removed_at, last_seen_at
+                )
+                SELECT
+                    id, youtube_id, file_path, source, status, position, anchor_youtube_id,
+                    title, artist, album, genres, release_year, duration_sec,
+                    raw_yt_title, raw_yt_uploader, raw_yt_thumbnail,
+                    enrichment_status, enrichment_confidence, tags_locked,
+                    added_date, orphaned_at, removed_at, last_seen_at
+                FROM tracks;
+                """
+            )
+            self.conn.execute("DROP TABLE tracks;")
+            self.conn.execute("ALTER TABLE tracks_new RENAME TO tracks;")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tracks_status_pos ON tracks(status, position);"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tracks_yt_id ON tracks(youtube_id);"
+            )
+
+            fk_violations = self.conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if fk_violations:
+                raise RuntimeError(
+                    "Foreign key check failed while migrating tracks to schema v3"
+                )
+
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('schema_version', '3') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
             )
             self.conn.execute("COMMIT;")
         except Exception:
@@ -430,6 +530,7 @@ class LibraryDB:
         raw_yt_thumbnail: Optional[str] = None,
         enrichment_status: str = "pending",
         enrichment_confidence: Optional[float] = None,
+        enrichment_error: Optional[str] = None,
         tags_locked: int = 0,
         added_date: Optional[str] = None,
         last_seen_at: Optional[str] = None,
@@ -442,8 +543,8 @@ class LibraryDB:
                 youtube_id, file_path, source, status, position, anchor_youtube_id,
                 title, artist, album, genres, release_year, duration_sec,
                 raw_yt_title, raw_yt_uploader, raw_yt_thumbnail, enrichment_status,
-                enrichment_confidence, tags_locked, added_date, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                enrichment_confidence, enrichment_error, tags_locked, added_date, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 youtube_id,
@@ -463,6 +564,7 @@ class LibraryDB:
                 raw_yt_thumbnail,
                 enrichment_status,
                 enrichment_confidence,
+                enrichment_error,
                 tags_locked,
                 added_date or today,
                 last_seen_at,
@@ -604,7 +706,8 @@ class LibraryDB:
                 SUM(CASE WHEN status = 'orphaned' THEN 1 ELSE 0 END) AS orphaned,
                 SUM(CASE WHEN status = 'removed' THEN 1 ELSE 0 END) AS removed,
                 SUM(CASE WHEN status IN ('active', 'orphaned') AND enrichment_status = 'pending_review' THEN 1 ELSE 0 END) AS pending_review,
-                SUM(CASE WHEN status IN ('active', 'orphaned') AND enrichment_status = 'pending' THEN 1 ELSE 0 END) AS pending_enrich
+                SUM(CASE WHEN status IN ('active', 'orphaned') AND enrichment_status = 'pending' THEN 1 ELSE 0 END) AS pending_enrich,
+                SUM(CASE WHEN status IN ('active', 'orphaned') AND enrichment_status = 'fallback_retry' THEN 1 ELSE 0 END) AS fallback_retry
             FROM tracks
             """
         ).fetchone()
