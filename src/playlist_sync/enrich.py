@@ -378,6 +378,19 @@ def search_musicbrainz(
         if rel_fields["fallback_cover_art_url"]:
             breakdown["fallback_cover_art_url"] = rel_fields["fallback_cover_art_url"]
 
+        field_sources: dict[str, Any] = {}
+        if rec_title:
+            field_sources["title"] = "musicbrainz"
+        if rec_artist_str:
+            field_sources["artist"] = "musicbrainz"
+        if rel_fields["candidate_album"]:
+            field_sources["album"] = "musicbrainz"
+        if rel_fields["candidate_year"]:
+            field_sources["year"] = "musicbrainz"
+        if rel_fields["candidate_genres"]:
+            field_sources["genres"] = ["musicbrainz"]
+        breakdown["field_sources"] = field_sources
+
         candidates.append(
             {
                 "provider": "musicbrainz",
@@ -436,6 +449,11 @@ def lookup_acoustid(
             continue
         clean_artist = sanitize_metadata_text(rec_artist or "")
         score = round(float(match_score), 4)
+        field_sources: dict[str, Any] = {}
+        if clean_title:
+            field_sources["title"] = "acoustid"
+        if clean_artist:
+            field_sources["artist"] = "acoustid"
         cand = {
             "provider": "acoustid",
             "mb_recording_id": clean_mbid,
@@ -448,7 +466,7 @@ def lookup_acoustid(
             "candidate_duration_sec": duration_sec,
             "cover_art_url": None,
             "score": score,
-            "score_breakdown": {"acoustid_score": score},
+            "score_breakdown": {"acoustid_score": score, "field_sources": field_sources},
         }
         if clean_mbid:
             prev = by_mbid.get(clean_mbid)
@@ -520,6 +538,7 @@ def _enrich_acoustid_candidates_with_mb(
             continue
 
         rel_fields = _extract_mb_release_fields(rec)
+        fs = dict((cand.get("score_breakdown") or {}).get("field_sources") or {})
         cand.update(
             {
                 "mb_release_id": rel_fields["mb_release_id"],
@@ -531,6 +550,12 @@ def _enrich_acoustid_candidates_with_mb(
                 "cover_art_url": rel_fields["cover_art_url"],
             }
         )
+        if rel_fields["candidate_album"]:
+            fs["album"] = "musicbrainz"
+        if rel_fields["candidate_genres"]:
+            fs["genres"] = ["musicbrainz"]
+        if rel_fields["candidate_year"]:
+            fs["year"] = "musicbrainz"
         if rel_fields["fallback_cover_art_url"]:
             cand["score_breakdown"]["fallback_cover_art_url"] = rel_fields[
                 "fallback_cover_art_url"
@@ -538,9 +563,12 @@ def _enrich_acoustid_candidates_with_mb(
         mb_title = sanitize_metadata_text(rec.get("title") or "")
         if mb_title:
             cand["candidate_title"] = mb_title
+            fs["title"] = "musicbrainz"
         mb_artists = _format_mb_artist_credit(rec.get("artist-credit") or [])
         if mb_artists:
             cand["candidate_artist"] = sanitize_metadata_text(format_artist_tag(mb_artists))
+            fs["artist"] = "musicbrainz"
+        cand["score_breakdown"]["field_sources"] = fs
         cand["score_breakdown"]["mb_enriched"] = True
 
     return [c for c in candidates if c.get("candidate_title")]
@@ -564,24 +592,39 @@ def _merge_candidates(
             continue
         winner, loser = (cand, prev) if cand["score"] > prev["score"] else (prev, cand)
         merged = dict(winner)
-        merged_breakdown = dict(loser.get("score_breakdown") or {})
-        merged_breakdown.update(winner.get("score_breakdown") or {})
-        merged["score_breakdown"] = merged_breakdown
-        for key in (
-            "mb_release_id",
-            "candidate_album",
-            "candidate_year",
-            "candidate_duration_sec",
-            "cover_art_url",
-        ):
+        loser_breakdown = loser.get("score_breakdown") or {}
+        winner_breakdown = winner.get("score_breakdown") or {}
+        merged_breakdown = dict(loser_breakdown)
+        merged_breakdown.update(winner_breakdown)
+        merged_fs = dict(winner_breakdown.get("field_sources") or {})
+        loser_fs = dict(loser_breakdown.get("field_sources") or {})
+        for field_key, cand_key in (("album", "candidate_album"), ("year", "candidate_year")):
+            if not merged.get(cand_key) and loser.get(cand_key):
+                merged[cand_key] = loser[cand_key]
+                if loser_fs.get(field_key):
+                    merged_fs[field_key] = loser_fs[field_key]
+        for key in ("mb_release_id", "candidate_duration_sec", "cover_art_url"):
             if not merged.get(key) and loser.get(key):
                 merged[key] = loser[key]
         if not merged.get("candidate_genres") and loser.get("candidate_genres"):
             merged["candidate_genres"] = loser["candidate_genres"]
-        if not merged["score_breakdown"].get("fallback_cover_art_url") and (
-            loser.get("score_breakdown") or {}
-        ).get("fallback_cover_art_url"):
-            merged["score_breakdown"]["fallback_cover_art_url"] = loser["score_breakdown"][
+            if loser_fs.get("genres"):
+                merged_fs["genres"] = list(loser_fs["genres"])
+        merged_breakdown["field_sources"] = merged_fs
+        merged_providers = list(
+            dict.fromkeys(
+                list(loser_breakdown.get("merged_providers") or [])
+                + list(winner_breakdown.get("merged_providers") or [])
+                + [p for p in (winner.get("provider"), loser.get("provider")) if p]
+            )
+        )
+        if len(merged_providers) > 1:
+            merged_breakdown["merged_providers"] = merged_providers
+        merged["score_breakdown"] = merged_breakdown
+        if not merged["score_breakdown"].get("fallback_cover_art_url") and loser_breakdown.get(
+            "fallback_cover_art_url"
+        ):
+            merged["score_breakdown"]["fallback_cover_art_url"] = loser_breakdown[
                 "fallback_cover_art_url"
             ]
         by_mbid[mbid] = merged
@@ -598,6 +641,101 @@ def _fallback_catalog_cover_url(cand: Optional[dict[str, Any]]) -> Optional[str]
     return breakdown.get("fallback_cover_art_url") or None
 
 
+def build_provenance(
+    match_source: str,
+    fields: dict[str, Any],
+    *,
+    extra_providers: Optional[list[str]] = None,
+    gemini_model: Optional[str] = None,
+) -> dict[str, Any]:
+    """Assemble per-field provenance JSON for the final metadata written to a track."""
+    normalized_fields: dict[str, Any] = {
+        "title": fields.get("title") or None,
+        "artist": fields.get("artist") or None,
+        "album": fields.get("album") or None,
+        "year": fields.get("year") or None,
+        "genres": list(fields.get("genres") or []),
+        "cover": fields.get("cover") or None,
+    }
+    providers: list[str] = []
+    for src in (
+        [match_source]
+        + list(extra_providers or [])
+        + [
+            normalized_fields["title"],
+            normalized_fields["artist"],
+            normalized_fields["album"],
+            normalized_fields["year"],
+            *normalized_fields["genres"],
+            normalized_fields["cover"],
+        ]
+    ):
+        if src and src not in providers:
+            providers.append(src)
+    prov: dict[str, Any] = {
+        "match": match_source,
+        "providers": providers,
+        "fields": normalized_fields,
+    }
+    if gemini_model and "gemini" in providers:
+        prov["gemini_model"] = gemini_model
+    return prov
+
+
+def merge_genre_sources(
+    *genre_source_pairs: tuple[list[str], str | list[str]]
+) -> tuple[list[str], list[str]]:
+    """Merge genre lists in order while recording each source that contributed new genres."""
+    merged: list[str] = []
+    seen_genres: set[str] = set()
+    sources: list[str] = []
+
+    for genre_list, raw_src in genre_source_pairs:
+        added_any = False
+        for g in normalize_genres(genre_list):
+            key = g.casefold()
+            if key not in seen_genres:
+                seen_genres.add(key)
+                merged.append(g)
+                added_any = True
+        if added_any and raw_src:
+            src_list = raw_src if isinstance(raw_src, list) else [raw_src]
+            for s in src_list:
+                if s and s not in sources:
+                    sources.append(s)
+
+    return merged, sources
+
+
+def download_cover_art_with_source(
+    cover_art_url: Optional[str],
+    fallback_thumb_url: Optional[str],
+    *,
+    fallback_catalog_cover_url: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> tuple[Optional[bytes], Optional[str]]:
+    """Fetch cover art and return ``(image_bytes, source)``."""
+    sess = session or requests.Session()
+    headers = {"User-Agent": MB_USER_AGENT}
+
+    for url, source in (
+        (cover_art_url, "musicbrainz"),
+        (fallback_catalog_cover_url, "musicbrainz"),
+        (fallback_thumb_url, "youtube"),
+    ):
+        if not url:
+            continue
+        try:
+            resp = sess.get(url, headers=headers, timeout=12)
+            if resp.status_code == 200 and resp.content:
+                cropped = crop_thumbnail_square(resp.content)
+                if cropped:
+                    return cropped, source
+        except Exception as exc:
+            logger.debug("Cover art fetch failed for %s: %s", url, exc)
+    return None, None
+
+
 def download_cover_art(
     cover_art_url: Optional[str],
     fallback_thumb_url: Optional[str],
@@ -606,21 +744,32 @@ def download_cover_art(
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
     """Fetch release cover art, then release-group cover art, else square-cropped YouTube thumb."""
-    sess = session or requests.Session()
-    headers = {"User-Agent": MB_USER_AGENT}
+    img, _ = download_cover_art_with_source(
+        cover_art_url,
+        fallback_thumb_url,
+        fallback_catalog_cover_url=fallback_catalog_cover_url,
+        session=session,
+    )
+    return img
 
-    for url in (cover_art_url, fallback_catalog_cover_url, fallback_thumb_url):
-        if not url:
-            continue
-        try:
-            resp = sess.get(url, headers=headers, timeout=12)
-            if resp.status_code == 200 and resp.content:
-                cropped = crop_thumbnail_square(resp.content)
-                if cropped:
-                    return cropped
-        except Exception as exc:
-            logger.debug("Cover art fetch failed for %s: %s", url, exc)
-    return None
+
+def resolve_cover_art_with_source(
+    mp3_info: dict[str, Any],
+    catalog_cover_url: Optional[str],
+    yt_thumbnail_url: Optional[str],
+    *,
+    fallback_catalog_cover_url: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> tuple[Optional[bytes], Optional[str]]:
+    """Shared cover-art precedence rule returning ``(image_bytes, cover_source)``."""
+    if mp3_info.get("has_art"):
+        return None, "existing_tags"
+    return download_cover_art_with_source(
+        catalog_cover_url,
+        yt_thumbnail_url,
+        fallback_catalog_cover_url=fallback_catalog_cover_url,
+        session=session,
+    )
 
 
 def resolve_cover_art(
@@ -638,14 +787,14 @@ def resolve_cover_art(
     (4) otherwise the cropped square YouTube thumbnail. Returns None when nothing should
     be written (including when existing art should be left alone).
     """
-    if mp3_info.get("has_art"):
-        return None
-    return download_cover_art(
+    img, _ = resolve_cover_art_with_source(
+        mp3_info,
         catalog_cover_url,
         yt_thumbnail_url,
         fallback_catalog_cover_url=fallback_catalog_cover_url,
         session=session,
     )
+    return img
 
 
 @dataclass
@@ -675,6 +824,10 @@ class _TrackContext:
     alt_title: Optional[str] = None
     alt_artists: Optional[list[str]] = None
     provider_errors: list[str] = field(default_factory=list)
+    fallback_title_source: str = "existing_tags"
+    fallback_artist_source: Optional[str] = None
+    raw_album_source: Optional[str] = None
+    raw_year_source: Optional[str] = None
 
 
 def prepare_enrichment_context(
@@ -727,9 +880,28 @@ def prepare_enrichment_context(
         or mp3_info.get("title")
         or strip_legacy_prefix(mp3_path.stem)
     )
+    if (yt_meta or {}).get("track") or (yt_meta or {}).get("title") or track.get("raw_yt_title"):
+        fallback_title_source = "youtube"
+    elif mp3_info.get("title"):
+        fallback_title_source = "existing_tags"
+    elif track.get("source") == "youtube":
+        fallback_title_source = "youtube"
+    else:
+        fallback_title_source = "existing_tags"
+
     raw_artist = (yt_meta or {}).get("artist") or mp3_info.get("artist")
     raw_album = (yt_meta or {}).get("album") or mp3_info.get("album")
+    raw_album_source = (
+        "youtube"
+        if (yt_meta or {}).get("album")
+        else ("existing_tags" if mp3_info.get("album") else None)
+    )
     raw_year = (yt_meta or {}).get("release_year") or mp3_info.get("release_year")
+    raw_year_source = (
+        "youtube"
+        if (yt_meta or {}).get("release_year")
+        else ("existing_tags" if mp3_info.get("release_year") else None)
+    )
     yt_genres = normalize_genres((yt_meta or {}).get("genres"))
     existing_genres = normalize_genres(track.get("genres") or mp3_info.get("genres"))
     fallback_thumb = (yt_meta or {}).get("thumbnail") or track.get("raw_yt_thumbnail")
@@ -739,6 +911,14 @@ def prepare_enrichment_context(
     parsed = clean_artist_and_title(raw_title, known_artist=raw_artist)
     fallback_title = parsed.title
     fallback_artist = format_artist_tag(parsed.artists)
+    if not fallback_artist:
+        fallback_artist_source = None
+    elif (yt_meta or {}).get("artist"):
+        fallback_artist_source = "youtube"
+    elif mp3_info.get("artist"):
+        fallback_artist_source = "existing_tags"
+    else:
+        fallback_artist_source = fallback_title_source
     alt = alternate_interpretation(raw_title, raw_artist)
 
     auto_threshold = db.get_float_setting("confidence_auto", 0.88)
@@ -857,6 +1037,10 @@ def prepare_enrichment_context(
         alt_title=alt.title if alt else None,
         alt_artists=alt.artists if alt else None,
         provider_errors=provider_errors,
+        fallback_title_source=fallback_title_source,
+        fallback_artist_source=fallback_artist_source,
+        raw_album_source=raw_album_source,
+        raw_year_source=raw_year_source,
     )
 
 
@@ -864,19 +1048,56 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
     """Tier 4: write a high-confidence MusicBrainz/AcoustID match directly to ID3 + SQLite."""
     best = ctx.best
     assert best is not None
-    final_title = sanitize_metadata_text(best["candidate_title"] or ctx.fallback_title)
-    final_artist = sanitize_metadata_text(best["candidate_artist"] or ctx.fallback_artist)
-    final_album = sanitize_metadata_text(best.get("candidate_album") or ctx.raw_album or "")
-    final_genres = normalize_genres(
-        ctx.yt_genres + normalize_genres(best.get("candidate_genres")) + ctx.existing_genres
+    breakdown = best.get("score_breakdown") or {}
+    fs = breakdown.get("field_sources") or {}
+    provider = best["provider"]
+
+    cand_title = sanitize_metadata_text(best["candidate_title"] or "")
+    final_title = cand_title or sanitize_metadata_text(ctx.fallback_title)
+    title_source = (fs.get("title") or provider) if cand_title else (ctx.fallback_title_source if final_title else None)
+
+    cand_artist = sanitize_metadata_text(best.get("candidate_artist") or "")
+    final_artist = cand_artist or sanitize_metadata_text(ctx.fallback_artist)
+    artist_source = (fs.get("artist") or provider) if cand_artist else (ctx.fallback_artist_source if final_artist else None)
+
+    cand_album = sanitize_metadata_text(best.get("candidate_album") or "")
+    final_album = cand_album or sanitize_metadata_text(ctx.raw_album or "")
+    album_source = (fs.get("album") or provider) if cand_album else (ctx.raw_album_source if final_album else None)
+
+    cand_genres = normalize_genres(best.get("candidate_genres"))
+    final_genres, genre_sources = merge_genre_sources(
+        (ctx.yt_genres, "youtube"),
+        (cand_genres, fs.get("genres") or provider),
+        (ctx.existing_genres, "existing_tags"),
     )
-    final_year = best.get("candidate_year") or ctx.raw_year
-    cover_bytes = resolve_cover_art(
+
+    cand_year = best.get("candidate_year")
+    final_year = cand_year or ctx.raw_year
+    year_source = (fs.get("year") or provider) if cand_year else (ctx.raw_year_source if final_year else None)
+
+    cover_bytes, cover_source = resolve_cover_art_with_source(
         ctx.mp3_info,
         best.get("cover_art_url"),
         ctx.fallback_thumb,
         fallback_catalog_cover_url=_fallback_catalog_cover_url(best),
         session=session,
+    )
+
+    gemini_model = breakdown.get("gemini_model") or (
+        breakdown.get("model") if provider == "gemini" else None
+    )
+    provenance = build_provenance(
+        provider,
+        {
+            "title": title_source,
+            "artist": artist_source,
+            "album": album_source,
+            "year": year_source,
+            "genres": genre_sources,
+            "cover": cover_source,
+        },
+        extra_providers=breakdown.get("merged_providers"),
+        gemini_model=gemini_model,
     )
 
     write_mp3_tags(
@@ -907,14 +1128,23 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
             enrichment_status="auto_tagged",
             enrichment_confidence=ctx.best_score,
             enrichment_error=None,
+            enrichment_source=provider,
+            enrichment_provenance=provenance,
         )
     return "auto_tagged"
 
 
-def _apply_fallback_tags(ctx: _TrackContext, *, session: Optional[requests.Session] = None) -> list[str]:
+def _apply_fallback_tags(
+    ctx: _TrackContext, *, session: Optional[requests.Session] = None
+) -> tuple[list[str], str, dict[str, Any]]:
     """Write conservative safe-fallback ID3 tags without wiping existing populated fields."""
-    cover_bytes = resolve_cover_art(ctx.mp3_info, None, ctx.fallback_thumb, session=session)
-    fallback_genres = normalize_genres(ctx.yt_genres + ctx.existing_genres)
+    cover_bytes, cover_source = resolve_cover_art_with_source(
+        ctx.mp3_info, None, ctx.fallback_thumb, session=session
+    )
+    fallback_genres, genre_sources = merge_genre_sources(
+        (ctx.yt_genres, "youtube"),
+        (ctx.existing_genres, "existing_tags"),
+    )
     write_mp3_tags(
         ctx.mp3_path,
         title=ctx.fallback_title,
@@ -927,7 +1157,29 @@ def _apply_fallback_tags(ctx: _TrackContext, *, session: Optional[requests.Sessi
         source=ctx.track.get("source"),
         clear_blank_standard=False,
     )
-    return fallback_genres
+    saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
+    artist_source = (
+        ctx.fallback_artist_source
+        if ctx.fallback_artist
+        else ("existing_tags" if saved_artist else None)
+    )
+    match_source = (
+        "youtube"
+        if (ctx.track.get("source") == "youtube" or ctx.fallback_title_source == "youtube")
+        else "existing_tags"
+    )
+    provenance = build_provenance(
+        match_source,
+        {
+            "title": ctx.fallback_title_source if ctx.fallback_title else None,
+            "artist": artist_source,
+            "album": ctx.raw_album_source if ctx.raw_album else None,
+            "year": ctx.raw_year_source if ctx.raw_year else None,
+            "genres": genre_sources,
+            "cover": cover_source,
+        },
+    )
+    return fallback_genres, match_source, provenance
 
 
 def _finalize_review(
@@ -938,7 +1190,7 @@ def _finalize_review(
     confidence: Optional[float],
     session: Optional[requests.Session] = None,
 ) -> str:
-    fallback_genres = _apply_fallback_tags(ctx, session=session)
+    fallback_genres, match_source, provenance = _apply_fallback_tags(ctx, session=session)
     saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
     with db.transaction():
         db.replace_pending_candidates(ctx.track["id"], candidates_for_review)
@@ -956,6 +1208,8 @@ def _finalize_review(
             enrichment_status="pending_review",
             enrichment_confidence=confidence,
             enrichment_error=None,
+            enrichment_source=match_source,
+            enrichment_provenance=provenance,
         )
     return "pending_review"
 
@@ -967,7 +1221,7 @@ def _finalize_fallback_only(
     retryable_error: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> str:
-    fallback_genres = _apply_fallback_tags(ctx, session=session)
+    fallback_genres, match_source, provenance = _apply_fallback_tags(ctx, session=session)
     saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
     status = "fallback_retry" if retryable_error else "fallback_only"
     with db.transaction():
@@ -986,26 +1240,92 @@ def _finalize_fallback_only(
             enrichment_status=status,
             enrichment_confidence=ctx.best_score if ctx.best else None,
             enrichment_error=retryable_error,
+            enrichment_source=match_source,
+            enrichment_provenance=provenance,
         )
     return status
+
+
+def _is_unenriched_acoustid_best(ctx: _TrackContext) -> bool:
+    """Return True when the top candidate is an AcoustID hit whose MusicBrainz lookup failed."""
+    best = ctx.best
+    return bool(
+        best is not None
+        and best.get("provider") == "acoustid"
+        and (best.get("score_breakdown") or {}).get("mb_enriched") is False
+        and best.get("candidate_title")
+    )
+
+
+def _apply_gemini_metadata_to_acoustid_candidate(
+    cand: dict[str, Any],
+    gem_result: GeminiMatchResult,
+    model: str,
+    *,
+    existing_album: Optional[str] = None,
+    existing_year: Optional[int] = None,
+    existing_genres: Optional[list[str]] = None,
+) -> None:
+    """Backfill missing album, genres, and year from Gemini while keeping AcoustID's title/artist."""
+    breakdown = dict(cand.get("score_breakdown") or {})
+    fs = dict(breakdown.get("field_sources") or {})
+    if not cand.get("candidate_album") and not existing_album and gem_result.album:
+        cand["candidate_album"] = sanitize_metadata_text(gem_result.album)
+        fs["album"] = "gemini"
+    if gem_result.genres:
+        existing_keys = {
+            g.casefold()
+            for g in (list(cand.get("candidate_genres") or []) + list(existing_genres or []))
+        }
+        new_genres = [
+            g for g in normalize_genres(gem_result.genres) if g.casefold() not in existing_keys
+        ]
+        if new_genres:
+            cand["candidate_genres"] = normalize_genres(
+                list(cand.get("candidate_genres") or []) + new_genres
+            )
+            prev_g_srcs = list(fs.get("genres") or [])
+            if "gemini" not in prev_g_srcs:
+                prev_g_srcs.append("gemini")
+            fs["genres"] = prev_g_srcs
+    if not cand.get("candidate_year") and not existing_year and gem_result.release_year:
+        cand["candidate_year"] = gem_result.release_year
+        fs["year"] = "gemini"
+    breakdown["field_sources"] = fs
+    breakdown["gemini_enriched"] = True
+    breakdown["gemini_model"] = model
+    cand["score_breakdown"] = breakdown
 
 
 def _gemini_candidate_from_result(
     gem_result: GeminiMatchResult, model: str
 ) -> dict[str, Any]:
+    cand_artist = format_artist_tag(gem_result.artists)
+    cand_genres = normalize_genres(gem_result.genres)
+    fs: dict[str, Any] = {}
+    if gem_result.title:
+        fs["title"] = "gemini"
+    if cand_artist:
+        fs["artist"] = "gemini"
+    if gem_result.album:
+        fs["album"] = "gemini"
+    if gem_result.release_year:
+        fs["year"] = "gemini"
+    if cand_genres:
+        fs["genres"] = ["gemini"]
     return {
         "provider": "gemini",
         "mb_recording_id": None,
         "mb_release_id": None,
         "candidate_title": gem_result.title,
-        "candidate_artist": format_artist_tag(gem_result.artists),
+        "candidate_artist": cand_artist,
         "candidate_album": gem_result.album,
-        "candidate_genres": normalize_genres(gem_result.genres),
-        "candidate_year": None,
+        "candidate_genres": cand_genres,
+        "candidate_year": gem_result.release_year,
         "candidate_duration_sec": None,
         "cover_art_url": None,
         "score": gem_result.confidence if gem_result.confidence is not None else 0.0,
-        "score_breakdown": {"model": model, "self_reported": True},
+        "score_breakdown": {"model": model, "self_reported": True, "field_sources": fs},
     }
 
 
@@ -1020,13 +1340,30 @@ def _finalize_resolution(
 ) -> str:
     """Resolve tier 4 for a below-auto-threshold track once any Gemini result is known.
 
-    Every valid Gemini match always goes to review (its score is self-reported/unverified
-    and never compared with catalog scores). Gemini candidates are ordered first. When Gemini
-    says not_found (or is disabled), fall back to any reviewable catalog candidate, else write
-    safe fallback tags — marked ``fallback_retry`` if any enabled provider errored, or
-    ``fallback_only`` if all enabled providers returned a clean miss.
+    When the top candidate is an AcoustID hit whose MusicBrainz lookup failed and it meets
+    ``review_threshold``, keep AcoustID's title/artist and backfill only missing album,
+    genres, and year from Gemini. Otherwise, every valid Gemini match goes to review ordered
+    first (its score is self-reported/unverified and never compared with catalog scores).
+    When Gemini says not_found (or is disabled), fall back to any reviewable catalog
+    candidate, else write safe fallback tags — marked ``fallback_retry`` if any enabled
+    provider errored, or ``fallback_only`` if all enabled providers returned a clean miss.
     """
     if gem_result is not None and gem_result.match_status == "match":
+        if _is_unenriched_acoustid_best(ctx) and ctx.best_score >= ctx.review_threshold:
+            assert ctx.best is not None
+            _apply_gemini_metadata_to_acoustid_candidate(
+                ctx.best,
+                gem_result,
+                model,
+                existing_album=ctx.raw_album,
+                existing_year=ctx.raw_year,
+                existing_genres=ctx.yt_genres + ctx.existing_genres,
+            )
+            others = [c for c in ctx.candidates if c is not ctx.best]
+            candidates_for_review = [ctx.best] + others[:2]
+            return _finalize_review(
+                db, ctx, candidates_for_review, confidence=ctx.best_score, session=session
+            )
         gemini_candidate = _gemini_candidate_from_result(gem_result, model)
         candidates_for_review = [gemini_candidate] + ctx.candidates[:3]
         return _finalize_review(
@@ -1048,6 +1385,23 @@ def _finalize_resolution(
 
 
 def _build_gemini_input(ctx: _TrackContext) -> GeminiTrackInput:
+    if _is_unenriched_acoustid_best(ctx):
+        assert ctx.best is not None
+        ac_title = sanitize_metadata_text(ctx.best["candidate_title"])
+        ac_artist = sanitize_metadata_text(ctx.best.get("candidate_artist") or "")
+        ac_artists = [ac_artist] if ac_artist else ctx.parsed.artists
+        return GeminiTrackInput(
+            item_id=ctx.item_id,
+            filename_basename=ctx.mp3_path.name,
+            cleaned_title=ac_title,
+            artist_candidates=ac_artists,
+            existing_title=ac_title,
+            existing_artist=ac_artist or ctx.track.get("artist"),
+            existing_album=ctx.raw_album or ctx.track.get("album"),
+            existing_genres=ctx.existing_genres,
+            alt_title=ctx.fallback_title if ctx.fallback_title != ac_title else ctx.alt_title,
+            alt_artists=ctx.parsed.artists if ac_artists != ctx.parsed.artists else ctx.alt_artists,
+        )
     return GeminiTrackInput(
         item_id=ctx.item_id,
         filename_basename=ctx.mp3_path.name,
@@ -1099,11 +1453,15 @@ def enrich_track(
     if ctx is None:
         return "skipped_locked"
 
-    if ctx.best_score >= ctx.auto_threshold:
+    is_auto = ctx.best_score >= ctx.auto_threshold
+    needs_gemini_metadata = is_auto and _is_unenriched_acoustid_best(ctx)
+    if is_auto and not needs_gemini_metadata:
         return _finalize_auto(db, ctx, session=session)
 
     gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     if not gemini_enabled:
+        if is_auto:
+            return _finalize_auto(db, ctx, session=session)
         return _finalize_resolution(db, ctx, None, model, session=session)
 
     gemini_input = _build_gemini_input(ctx)
@@ -1127,6 +1485,18 @@ def enrich_track(
             track["id"],
             exc,
         )
+    if is_auto:
+        if gem_result is not None and gem_result.match_status == "match":
+            assert ctx.best is not None
+            _apply_gemini_metadata_to_acoustid_candidate(
+                ctx.best,
+                gem_result,
+                model,
+                existing_album=ctx.raw_album,
+                existing_year=ctx.raw_year,
+                existing_genres=ctx.yt_genres + ctx.existing_genres,
+            )
+        return _finalize_auto(db, ctx, session=session)
     return _finalize_resolution(
         db, ctx, gem_result, model, gemini_error=gem_error, session=session
     )
@@ -1153,21 +1523,26 @@ def finalize_enrichment_contexts(
     ``fallback_only`` when all enabled providers returned a clean miss.
     """
     statuses: dict[int, str] = {}
+    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
+    needs_gemini_auto: list[_TrackContext] = []
     unresolved: list[_TrackContext] = []
 
     for ctx in contexts:
         if ctx.best_score >= ctx.auto_threshold:
-            status = _finalize_auto(db, ctx, session=session)
-            statuses[ctx.track["id"]] = status
-            if progress_cb:
-                progress_cb(ctx, status)
+            if gemini_enabled and _is_unenriched_acoustid_best(ctx):
+                needs_gemini_auto.append(ctx)
+            else:
+                status = _finalize_auto(db, ctx, session=session)
+                statuses[ctx.track["id"]] = status
+                if progress_cb:
+                    progress_cb(ctx, status)
         else:
             unresolved.append(ctx)
 
-    if not unresolved:
+    gemini_queue = needs_gemini_auto + unresolved
+    if not gemini_queue:
         return statuses
 
-    gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     gemini_results: dict[str, GeminiMatchResult] = {}
     failed_item_ids: set[str] = set()
     batch_error_summary: Optional[str] = None
@@ -1176,11 +1551,11 @@ def finalize_enrichment_contexts(
         if gemini_breaker is not None and gemini_breaker.is_open:
             reason = gemini_breaker.last_error or "circuit breaker open"
             batch_error_summary = f"Gemini skipped (circuit breaker open: {reason})"
-            failed_item_ids.update(ctx.item_id for ctx in unresolved)
+            failed_item_ids.update(ctx.item_id for ctx in gemini_queue)
         else:
             max_consec = gemini_breaker.threshold if gemini_breaker is not None else None
             outcome = resolve_batches(
-                [_build_gemini_input(ctx) for ctx in unresolved],
+                [_build_gemini_input(ctx) for ctx in gemini_queue],
                 api_key=api_key,
                 model=model,
                 chunk_size=gemini_chunk_size,
@@ -1195,6 +1570,29 @@ def finalize_enrichment_contexts(
                 batch_error_summary = f"Gemini: {outcome.errors[-1]}"
             if outcome.circuit_open and gemini_breaker is not None:
                 gemini_breaker.trip(outcome.errors[-1] if outcome.errors else "Gemini batch failed")
+
+    for ctx in needs_gemini_auto:
+        tid = ctx.track["id"]
+        gem_result = gemini_results.get(ctx.item_id)
+        if gem_result is not None and gem_result.match_status == "match":
+            assert ctx.best is not None
+            _apply_gemini_metadata_to_acoustid_candidate(
+                ctx.best,
+                gem_result,
+                model,
+                existing_album=ctx.raw_album,
+                existing_year=ctx.raw_year,
+                existing_genres=ctx.yt_genres + ctx.existing_genres,
+            )
+        elif gem_result is None:
+            logger.warning(
+                "Gemini returned no usable metadata backfill for AcoustID track #%s; keeping AcoustID tags",
+                tid,
+            )
+        status = _finalize_auto(db, ctx, session=session)
+        statuses[tid] = status
+        if progress_cb:
+            progress_cb(ctx, status)
 
     for ctx in unresolved:
         tid = ctx.track["id"]

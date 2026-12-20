@@ -189,6 +189,19 @@ def test_cli_review_accepts_candidate_and_notifies(
         assert t["album"] == "True Album"
         assert t["genres"] == ["Indie", "Pop"]
         assert t["enrichment_status"] == "reviewed"
+        assert t["enrichment_source"] == "musicbrainz"
+        assert t["enrichment_provenance"] == {
+            "match": "musicbrainz",
+            "providers": ["musicbrainz", "youtube"],
+            "fields": {
+                "title": "musicbrainz",
+                "artist": "musicbrainz",
+                "album": "musicbrainz",
+                "year": "musicbrainz",
+                "genres": ["youtube", "musicbrainz"],
+                "cover": None,
+            },
+        }
         assert t["tags_locked"] == 1
     assert read_mp3_info(lib / "Uncertain Song.mp3")["genres"] == ["Indie", "Pop"]
 
@@ -446,6 +459,88 @@ def test_cli_review_displays_acoustid_plus_mb_and_passes_fallback_cover(
     assert "Electronic" in res.output
     assert "2019" in res.output
     assert cover_mock.call_args.kwargs["fallback_catalog_cover_url"] == rg_cover
+    with LibraryDB.open(lib) as db:
+        t = db.get_by_youtube_id("yt_ac")
+        assert t["enrichment_source"] == "acoustid"
+        assert t["enrichment_provenance"] == {
+            "match": "acoustid",
+            "providers": ["acoustid", "musicbrainz"],
+            "fields": {
+                "title": "musicbrainz",
+                "artist": "musicbrainz",
+                "album": "musicbrainz",
+                "year": "musicbrainz",
+                "genres": ["musicbrainz"],
+                "cover": None,
+            },
+        }
+
+
+def test_cli_tag_partial_edit_updates_only_modified_field_provenance(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLTAG", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Song.mp3")
+    initial_prov = {
+        "match": "musicbrainz",
+        "providers": ["musicbrainz"],
+        "fields": {
+            "title": "musicbrainz",
+            "artist": "musicbrainz",
+            "album": "musicbrainz",
+            "year": "musicbrainz",
+            "genres": ["musicbrainz"],
+            "cover": "musicbrainz",
+        },
+    }
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id="yttag",
+                file_path="Song.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Orig Title",
+                artist="Orig Artist",
+                album="Orig Album",
+                genres=["Rock"],
+                release_year=2020,
+                enrichment_status="auto_tagged",
+                enrichment_source="musicbrainz",
+                enrichment_provenance=initial_prov,
+            )
+
+    # Lock-only does not overwrite provenance
+    res_lock = runner.invoke(app, ["tag", "1", "--lock"])
+    assert res_lock.exit_code == 0, res_lock.output
+    with LibraryDB.open(lib) as db:
+        t = db.get_track(tid)
+        assert t["enrichment_source"] == "musicbrainz"
+        assert t["enrichment_provenance"] == initial_prov
+
+    # Editing just --title marks title as manual while preserving musicbrainz on other fields
+    res_edit = runner.invoke(app, ["tag", "1", "--title", "Custom Title"])
+    assert res_edit.exit_code == 0, res_edit.output
+    with LibraryDB.open(lib) as db:
+        t = db.get_track(tid)
+        assert t["enrichment_source"] == "manual"
+        assert t["enrichment_provenance"] == {
+            "match": "manual",
+            "providers": ["manual", "musicbrainz"],
+            "fields": {
+                "title": "manual",
+                "artist": "musicbrainz",
+                "album": "musicbrainz",
+                "year": "musicbrainz",
+                "genres": ["musicbrainz"],
+                "cover": "musicbrainz",
+            },
+        }
 
 
 def test_cli_enrich_fails_loudly_when_acoustid_key_set_without_fpcalc(

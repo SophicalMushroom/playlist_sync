@@ -1,4 +1,4 @@
-"""Tests for the SQLite schema migrations (schema_version 1 -> 2 -> 3)."""
+"""Tests for the SQLite schema migrations (schema_version 1 -> 2 -> 3 -> 4)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,14 @@ import sqlite3
 from pathlib import Path
 
 from playlist_sync.db import SCHEMA_SQL, LibraryDB
+
+
+_V4_COLUMNS = """    enrichment_source     TEXT
+                          CHECK (enrichment_source IS NULL OR enrichment_source IN (
+                              'musicbrainz', 'acoustid', 'gemini', 'youtube', 'manual', 'existing_tags'
+                          )),
+    enrichment_provenance TEXT,
+"""
 
 
 def _write_v1_database(db_path: Path) -> int:
@@ -18,6 +26,7 @@ def _write_v1_database(db_path: Path) -> int:
             "'fallback_only'",
         )
         .replace("    enrichment_error      TEXT,\n", "")
+        .replace(_V4_COLUMNS, "")
     )
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys=ON;")
@@ -41,10 +50,14 @@ def _write_v1_database(db_path: Path) -> int:
 
 def _write_v2_database(db_path: Path) -> int:
     """Create a schema-version-2 database (no fallback_retry status, no enrichment_error column)."""
-    old_schema = SCHEMA_SQL.replace(
-        "'fallback_only', 'fallback_retry'",
-        "'fallback_only'",
-    ).replace("    enrichment_error      TEXT,\n", "")
+    old_schema = (
+        SCHEMA_SQL.replace(
+            "'fallback_only', 'fallback_retry'",
+            "'fallback_only'",
+        )
+        .replace("    enrichment_error      TEXT,\n", "")
+        .replace(_V4_COLUMNS, "")
+    )
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.executescript(old_schema)
@@ -65,13 +78,36 @@ def _write_v2_database(db_path: Path) -> int:
     return tid
 
 
-def test_open_migrates_v1_database_to_v3(lib_dir: Path) -> None:
+def _write_v3_database(db_path: Path) -> int:
+    """Create a schema-version-3 database (no enrichment_source / enrichment_provenance)."""
+    old_schema = SCHEMA_SQL.replace(_V4_COLUMNS, "")
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.executescript(old_schema)
+    conn.execute("INSERT INTO settings(key,value) VALUES ('schema_version','3')")
+    conn.execute("INSERT INTO settings(key,value) VALUES ('playlist_url','https://x')")
+    conn.execute(
+        "INSERT INTO tracks (youtube_id, file_path, source, status, position, genres, enrichment_status, added_date) "
+        "VALUES ('yt1','a.mp3','youtube','active',1,'[]','reviewed','2024-01-01')"
+    )
+    tid = conn.execute("SELECT id FROM tracks").fetchone()[0]
+    conn.execute(
+        "INSERT INTO enrichment_candidates (track_id, provider, candidate_genres, score, status, created_at) "
+        "VALUES (?, 'musicbrainz', '[]', 0.9, 'accepted', '2024-01-01')",
+        (tid,),
+    )
+    conn.commit()
+    conn.close()
+    return tid
+
+
+def test_open_migrates_v1_database_to_v4(lib_dir: Path) -> None:
     db_path = lib_dir / ".playlist_sync.db"
     tid = _write_v1_database(db_path)
 
     db = LibraryDB.open(lib_dir)
     try:
-        assert db.get_setting("schema_version") == "3"
+        assert db.get_setting("schema_version") == "4"
         assert db.get_setting("gemini_api_key") == ""
         assert db.get_setting("gemini_model")
 
@@ -101,16 +137,17 @@ def test_open_migrates_v1_database_to_v3(lib_dir: Path) -> None:
         # Backups of pre-migration files were created automatically
         assert (lib_dir / ".playlist_sync.db.pre-v2.bak").exists()
         assert (lib_dir / ".playlist_sync.db.pre-v3.bak").exists()
+        assert (lib_dir / ".playlist_sync.db.pre-v4.bak").exists()
     finally:
         db.close()
 
 
-def test_open_migrates_v2_database_to_v3(lib_dir: Path) -> None:
+def test_open_migrates_v2_database_to_v4(lib_dir: Path) -> None:
     db_path = lib_dir / ".playlist_sync.db"
     tid = _write_v2_database(db_path)
 
     with LibraryDB.open(lib_dir) as db:
-        assert db.get_setting("schema_version") == "3"
+        assert db.get_setting("schema_version") == "4"
         cols = [r[1] for r in db.conn.execute("PRAGMA table_info(tracks)").fetchall()]
         assert "enrichment_error" in cols
         db.update_track(tid, enrichment_status="fallback_retry", enrichment_error="quota")
@@ -129,22 +166,50 @@ def test_migration_is_idempotent_on_second_open(lib_dir: Path) -> None:
     _write_v1_database(db_path)
 
     with LibraryDB.open(lib_dir) as db:
-        assert db.get_setting("schema_version") == "3"
+        assert db.get_setting("schema_version") == "4"
 
     # Re-opening an already-migrated database is a safe no-op
     with LibraryDB.open(lib_dir) as db2:
-        assert db2.get_setting("schema_version") == "3"
+        assert db2.get_setting("schema_version") == "4"
         candidates = db2.conn.execute("SELECT * FROM enrichment_candidates").fetchall()
         assert len(candidates) == 1
 
 
-def test_new_libraries_start_at_schema_v3(lib_dir: Path) -> None:
+def test_open_migrates_v3_database_to_v4(lib_dir: Path) -> None:
+    db_path = lib_dir / ".playlist_sync.db"
+    tid = _write_v3_database(db_path)
+
+    with LibraryDB.open(lib_dir) as db:
+        assert db.get_setting("schema_version") == "4"
+        cols = [r[1] for r in db.conn.execute("PRAGMA table_info(tracks)").fetchall()]
+        assert "enrichment_source" in cols
+        assert "enrichment_provenance" in cols
+        assert (lib_dir / ".playlist_sync.db.pre-v4.bak").exists()
+
+        # Backfilled from accepted candidate
+        track = db.get_track(tid)
+        assert track["enrichment_source"] == "musicbrainz"
+        assert track["enrichment_provenance"] is None
+
+        prov = {
+            "match": "acoustid",
+            "providers": ["acoustid", "gemini"],
+            "fields": {"title": "acoustid", "artist": "acoustid", "album": "gemini", "year": "gemini", "genres": ["gemini"], "cover": None},
+        }
+        db.update_track(tid, enrichment_source="acoustid", enrichment_provenance=prov)
+        db.conn.commit()
+        assert db.get_track(tid)["enrichment_provenance"] == prov
+
+
+def test_new_libraries_start_at_schema_v4(lib_dir: Path) -> None:
     db = LibraryDB.init_new(lib_dir, "https://www.youtube.com/playlist?list=PLNEW")
     try:
-        assert db.get_setting("schema_version") == "3"
+        assert db.get_setting("schema_version") == "4"
         cols = [r[1] for r in db.conn.execute("PRAGMA table_info(tracks)").fetchall()]
         assert "raw_yt_thumbnail" in cols
         assert "enrichment_error" in cols
+        assert "enrichment_source" in cols
+        assert "enrichment_provenance" in cols
         tid = db.insert_track(
             youtube_id="yt1",
             file_path="a.mp3",

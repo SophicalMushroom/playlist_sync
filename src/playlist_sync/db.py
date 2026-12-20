@@ -13,7 +13,7 @@ from typing import Any, Iterator, Optional
 from playlist_sync.config import DB_FILENAME
 from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_MUSICBRAINZ_ATTEMPTS = 1
 
 DEFAULT_SETTINGS = {
@@ -58,6 +58,11 @@ CREATE TABLE IF NOT EXISTS tracks (
                           )),
     enrichment_confidence REAL,
     enrichment_error      TEXT,
+    enrichment_source     TEXT
+                          CHECK (enrichment_source IS NULL OR enrichment_source IN (
+                              'musicbrainz', 'acoustid', 'gemini', 'youtube', 'manual', 'existing_tags'
+                          )),
+    enrichment_provenance TEXT,
     tags_locked           INTEGER NOT NULL DEFAULT 0,
     added_date            TEXT NOT NULL,
     orphaned_at           TEXT,
@@ -162,6 +167,8 @@ class LibraryDB:
             self._migrate_v1_to_v2()
         if current < 3:
             self._migrate_v2_to_v3()
+        if current < 4:
+            self._migrate_v3_to_v4()
 
     def _migrate_v1_to_v2(self) -> None:
         """Rebuild enrichment_candidates to allow provider='gemini' and add raw_yt_thumbnail.
@@ -256,6 +263,59 @@ class LibraryDB:
             raise
         finally:
             self.conn.execute("PRAGMA foreign_keys=ON;")
+            self.conn.isolation_level = prev_isolation
+
+    def _migrate_v3_to_v4(self) -> None:
+        """Add enrichment_source and enrichment_provenance columns to tracks."""
+        backup_path = self.db_path.with_name(self.db_path.name + ".pre-v4.bak")
+        if not backup_path.exists():
+            self.conn.commit()
+            shutil.copy2(self.db_path, backup_path)
+
+        prev_isolation = self.conn.isolation_level
+        self.conn.isolation_level = None
+        try:
+            self.conn.execute("BEGIN;")
+            existing_cols = {
+                r[1] for r in self.conn.execute("PRAGMA table_info(tracks)").fetchall()
+            }
+            if "enrichment_source" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN enrichment_source TEXT "
+                    "CHECK (enrichment_source IS NULL OR enrichment_source IN ("
+                    "'musicbrainz', 'acoustid', 'gemini', 'youtube', 'manual', 'existing_tags'"
+                    "));"
+                )
+            if "enrichment_provenance" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN enrichment_provenance TEXT;"
+                )
+            self.conn.execute(
+                """
+                UPDATE tracks
+                SET enrichment_source = (
+                    SELECT ec.provider
+                    FROM enrichment_candidates ec
+                    WHERE ec.track_id = tracks.id AND ec.status = 'accepted'
+                    ORDER BY ec.id DESC
+                    LIMIT 1
+                )
+                WHERE enrichment_source IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM enrichment_candidates ec
+                      WHERE ec.track_id = tracks.id AND ec.status = 'accepted'
+                  );
+                """
+            )
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('schema_version', '4') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+            )
+            self.conn.execute("COMMIT;")
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+        finally:
             self.conn.isolation_level = prev_isolation
 
     def _migrate_v2_to_v3(self) -> None:
@@ -354,6 +414,59 @@ class LibraryDB:
             self.conn.execute("PRAGMA foreign_keys=ON;")
             self.conn.isolation_level = prev_isolation
 
+    def _migrate_v3_to_v4(self) -> None:
+        """Add enrichment_source and enrichment_provenance columns to tracks."""
+        backup_path = self.db_path.with_name(self.db_path.name + ".pre-v4.bak")
+        if not backup_path.exists():
+            self.conn.commit()
+            shutil.copy2(self.db_path, backup_path)
+
+        prev_isolation = self.conn.isolation_level
+        self.conn.isolation_level = None
+        try:
+            self.conn.execute("BEGIN;")
+            existing_cols = {
+                r[1] for r in self.conn.execute("PRAGMA table_info(tracks)").fetchall()
+            }
+            if "enrichment_source" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN enrichment_source TEXT "
+                    "CHECK (enrichment_source IS NULL OR enrichment_source IN ("
+                    "'musicbrainz', 'acoustid', 'gemini', 'youtube', 'manual', 'existing_tags'"
+                    "));"
+                )
+            if "enrichment_provenance" not in existing_cols:
+                self.conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN enrichment_provenance TEXT;"
+                )
+            self.conn.execute(
+                """
+                UPDATE tracks
+                SET enrichment_source = (
+                    SELECT ec.provider
+                    FROM enrichment_candidates ec
+                    WHERE ec.track_id = tracks.id AND ec.status = 'accepted'
+                    ORDER BY ec.id DESC
+                    LIMIT 1
+                )
+                WHERE enrichment_source IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM enrichment_candidates ec
+                      WHERE ec.track_id = tracks.id AND ec.status = 'accepted'
+                  );
+                """
+            )
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('schema_version', '4') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value;"
+            )
+            self.conn.execute("COMMIT;")
+        except Exception:
+            self.conn.execute("ROLLBACK;")
+            raise
+        finally:
+            self.conn.isolation_level = prev_isolation
+
     def close(self) -> None:
         self.conn.close()
 
@@ -403,6 +516,17 @@ class LibraryDB:
     def _track_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         track = dict(row)
         track["genres"] = json.loads(track["genres"])
+        raw_prov = track.get("enrichment_provenance")
+        if isinstance(raw_prov, str) and raw_prov:
+            try:
+                parsed_prov = json.loads(raw_prov)
+                track["enrichment_provenance"] = (
+                    parsed_prov if isinstance(parsed_prov, dict) else None
+                )
+            except (TypeError, ValueError):
+                track["enrichment_provenance"] = None
+        else:
+            track["enrichment_provenance"] = None
         return track
 
     @classmethod
@@ -531,20 +655,26 @@ class LibraryDB:
         enrichment_status: str = "pending",
         enrichment_confidence: Optional[float] = None,
         enrichment_error: Optional[str] = None,
+        enrichment_source: Optional[str] = None,
+        enrichment_provenance: Optional[dict[str, Any]] = None,
         tags_locked: int = 0,
         added_date: Optional[str] = None,
         last_seen_at: Optional[str] = None,
     ) -> int:
         norm_path = file_path.replace("\\", "/") if file_path else None
         today = date.today().isoformat()
+        prov_json = (
+            json.dumps(enrichment_provenance) if enrichment_provenance is not None else None
+        )
         cur = self.conn.execute(
             """
             INSERT INTO tracks (
                 youtube_id, file_path, source, status, position, anchor_youtube_id,
                 title, artist, album, genres, release_year, duration_sec,
                 raw_yt_title, raw_yt_uploader, raw_yt_thumbnail, enrichment_status,
-                enrichment_confidence, enrichment_error, tags_locked, added_date, last_seen_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                enrichment_confidence, enrichment_error, enrichment_source,
+                enrichment_provenance, tags_locked, added_date, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 youtube_id,
@@ -565,6 +695,8 @@ class LibraryDB:
                 enrichment_status,
                 enrichment_confidence,
                 enrichment_error,
+                enrichment_source,
+                prov_json,
                 tags_locked,
                 added_date or today,
                 last_seen_at,
@@ -577,6 +709,11 @@ class LibraryDB:
             return
         if "genres" in fields:
             fields["genres"] = json.dumps(fields["genres"])
+        if "enrichment_provenance" in fields:
+            prov = fields["enrichment_provenance"]
+            fields["enrichment_provenance"] = (
+                json.dumps(prov) if prov is not None else None
+            )
         if "file_path" in fields and fields["file_path"] is not None:
             fields["file_path"] = str(fields["file_path"]).replace("\\", "/")
         assignments = ", ".join(f"{col} = ?" for col in fields)

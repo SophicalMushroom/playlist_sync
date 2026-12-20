@@ -41,9 +41,10 @@ For each track identify the actual released song, if you are confident you recog
 Rules:
 - Only set match_status to "match" when you are genuinely confident you know the real song.
 - If you do not confidently recognize it, set match_status to "not_found" and leave title, \
-artists, album, and genres null. Never invent or guess a plausible-sounding answer.
+artists, album, genres, and release_year null. Never invent or guess a plausible-sounding answer.
 - The provided cleaned title and artist candidates may be wrong (e.g. the artist/title order \
 may be swapped, or the text may contain leftover noise); verify rather than trust them.
+- release_year should be the 4-digit original release year as an integer if known, else null.
 - confidence is your own 0.0-1.0 certainty in the match; omit or set null when not_found.
 - Leave any field you don't know as null instead of guessing.
 - Return exactly one result object per input item, each with the same item_id as its input, \
@@ -71,6 +72,7 @@ RESPONSE_SCHEMA = {
                         "items": {"type": "STRING"},
                         "nullable": True,
                     },
+                    "release_year": {"type": "INTEGER", "nullable": True},
                     "confidence": {"type": "NUMBER", "nullable": True},
                 },
                 "required": ["item_id", "match_status"],
@@ -109,6 +111,7 @@ class GeminiMatchResult:
     artists: list[str] = field(default_factory=list)
     album: Optional[str] = None
     genres: list[str] = field(default_factory=list)
+    release_year: Optional[int] = None
     confidence: Optional[float] = None
 
 
@@ -292,6 +295,22 @@ def _validate_and_collect(
                 continue
             genres = [g for g in genres_raw if isinstance(g, str) and g.strip()]
 
+        release_year_raw = raw.get("release_year")
+        release_year: Optional[int] = None
+        if release_year_raw is not None:
+            if isinstance(release_year_raw, bool) or not isinstance(release_year_raw, int):
+                logger.warning(
+                    "Gemini result for %s has non-integer release_year; ignoring", item_id
+                )
+            elif 1800 <= release_year_raw <= 2100:
+                release_year = release_year_raw
+            else:
+                logger.warning(
+                    "Gemini result for %s has out-of-range release_year %r; ignoring",
+                    item_id,
+                    release_year_raw,
+                )
+
         if status == "match" and not title:
             logger.warning(
                 "Gemini result for %s is a match with no title; treating as inconsistent", item_id
@@ -305,6 +324,7 @@ def _validate_and_collect(
             artists=artists,
             album=album,
             genres=genres,
+            release_year=release_year,
             confidence=confidence,
         )
     return results

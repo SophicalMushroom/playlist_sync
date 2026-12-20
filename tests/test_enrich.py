@@ -1138,3 +1138,306 @@ def test_acoustid_miss_mb_miss_gemini_match_goes_to_review_first(
     assert cands[0]["provider"] == "gemini"
     assert cands[0]["candidate_title"] == "Gemini Song"
 
+
+def test_acoustid_high_confidence_mb_fail_uses_gemini_only_for_missing_metadata(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_path = make_mp3(lib_dir / "messy_filename.mp3", frames=120)
+    write_mp3_tags(mp3_path, album="Existing Album", genres=["Pop"])
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="messy_filename.mp3", source="manual",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+        db.set_setting("gemini_api_key", "fake-gemini-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.95, "mbid-503", "AcoustID Title", "AcoustID Artist")],
+    )
+    sess = MagicMock()
+    sess.get.return_value = MagicMock(status_code=503, content=b"")
+
+    captured_inputs: list[Any] = []
+
+    def _fake_query(items: Any, **_kw: Any) -> dict[str, GeminiMatchResult]:
+        captured_inputs.extend(items)
+        return {
+            items[0].item_id: GeminiMatchResult(
+                item_id=items[0].item_id,
+                match_status="match",
+                title="Gemini Override Title",
+                artists=["Gemini Override Artist"],
+                album="Gemini Album",
+                genres=["Synthpop", "pop"],
+                release_year=1987,
+                confidence=0.95,
+            )
+        }
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _fake_query)
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "auto_tagged"
+    assert len(captured_inputs) == 1
+    assert captured_inputs[0].cleaned_title == "AcoustID Title"
+    assert captured_inputs[0].artist_candidates == ["AcoustID Artist"]
+
+    updated = db.get_track(tid)
+    assert updated["title"] == "AcoustID Title"
+    assert updated["artist"] == "AcoustID Artist"
+    assert updated["album"] == "Existing Album"  # existing local album preserved
+    assert updated["release_year"] == 1987  # missing year filled from Gemini
+    assert updated["genres"] == ["Synthpop", "Pop"]  # merged & deduplicated
+    assert updated["enrichment_source"] == "acoustid"
+    assert updated["enrichment_provenance"] == {
+        "match": "acoustid",
+        "providers": ["acoustid", "existing_tags", "gemini"],
+        "gemini_model": "gemini-4-helium",
+        "fields": {
+            "title": "acoustid",
+            "artist": "acoustid",
+            "album": "existing_tags",
+            "year": "gemini",
+            "genres": ["gemini", "existing_tags"],
+            "cover": None,
+        },
+    }
+
+    tags = read_mp3_info(mp3_path)
+    assert tags["title"] == "AcoustID Title"
+    assert tags["artist"] == "AcoustID Artist"
+    assert tags["album"] == "Existing Album"
+    assert tags["release_year"] == 1987
+    assert tags["genres"] == ["Synthpop", "Pop"]
+
+
+def test_acoustid_high_confidence_mb_fail_batch_fills_all_missing_fields_and_survives_gemini_error(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_ok = make_mp3(lib_dir / "batch_ok.mp3", frames=120)
+    mp3_err = make_mp3(lib_dir / "batch_err.mp3", frames=120)
+    with db.transaction():
+        tid_ok = db.insert_track(
+            youtube_id=None, file_path="batch_ok.mp3", source="manual", status="active", position=1,
+        )
+        tid_err = db.insert_track(
+            youtube_id=None, file_path="batch_err.mp3", source="manual", status="active", position=2,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+        db.set_setting("gemini_api_key", "fake-gemini-key")
+
+    def _match(_api_key: str, fp: str, *_a: Any, **_kw: Any) -> list[tuple[float, str, str, str]]:
+        if "batch_ok" in fp:
+            return [(0.96, "mbid-ok", "FP Ok Title", "FP Ok Artist")]
+        return [(0.94, "mbid-err", "FP Err Title", "FP Err Artist")]
+
+    _install_fake_acoustid(monkeypatch, _match)
+    sess = MagicMock()
+    sess.get.return_value = MagicMock(status_code=503, content=b"")
+
+    captured: list[Any] = []
+
+    def _fake_resolve(items: Any, **_kw: Any) -> GeminiBatchOutcome:
+        captured.extend(items)
+        return GeminiBatchOutcome(
+            results={
+                str(tid_ok): GeminiMatchResult(
+                    item_id=str(tid_ok),
+                    match_status="match",
+                    title="Wrong Title",
+                    artists=["Wrong Artist"],
+                    album="Backfilled Album",
+                    genres=["Electronic"],
+                    release_year=2004,
+                    confidence=0.9,
+                )
+            },
+            errors=["timeout for item 2"],
+            failed_item_ids={str(tid_err)},
+        )
+
+    monkeypatch.setattr("playlist_sync.enrich.resolve_batches", _fake_resolve)
+
+    statuses = enrich_tracks_batch(
+        db, [db.get_track(tid_ok), db.get_track(tid_err)], session=sess
+    )
+
+    assert statuses[tid_ok] == "auto_tagged"
+    assert statuses[tid_err] == "auto_tagged"
+    assert {i.cleaned_title for i in captured} == {"FP Ok Title", "FP Err Title"}
+
+    ok = db.get_track(tid_ok)
+    assert ok["title"] == "FP Ok Title"
+    assert ok["artist"] == "FP Ok Artist"
+    assert ok["album"] == "Backfilled Album"
+    assert ok["genres"] == ["Electronic"]
+    assert ok["release_year"] == 2004
+
+    err = db.get_track(tid_err)
+    assert err["title"] == "FP Err Title"
+    assert err["artist"] == "FP Err Artist"
+    assert read_mp3_info(mp3_ok)["album"] == "Backfilled Album"
+    assert read_mp3_info(mp3_err)["title"] == "FP Err Title"
+
+
+def test_acoustid_medium_confidence_mb_fail_enriches_review_candidate_with_gemini_metadata(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "medium_mb_fail.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="medium_mb_fail.mp3", source="manual",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+        db.set_setting("gemini_api_key", "fake-gemini-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.75, "mbid-mid", "AcoustID Mid Title", "AcoustID Mid Artist")],
+    )
+    sess = MagicMock()
+    sess.get.return_value = MagicMock(status_code=503, content=b"")
+
+    captured: list[Any] = []
+
+    def _fake_query(items: Any, **_kw: Any) -> dict[str, GeminiMatchResult]:
+        captured.extend(items)
+        return {
+            items[0].item_id: GeminiMatchResult(
+                item_id=items[0].item_id,
+                match_status="match",
+                title="Different Gemini Title",
+                artists=["Different Gemini Artist"],
+                album="Gemini Mid Album",
+                genres=["Indie"],
+                release_year=2015,
+                confidence=0.88,
+            )
+        }
+
+    monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _fake_query)
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "pending_review"
+    assert len(captured) == 1
+    assert captured[0].cleaned_title == "AcoustID Mid Title"
+    assert captured[0].artist_candidates == ["AcoustID Mid Artist"]
+
+    cands = db.get_pending_reviews()[0]["candidates"]
+    top = cands[0]
+    assert top["provider"] == "acoustid"
+    assert top["candidate_title"] == "AcoustID Mid Title"
+    assert top["candidate_artist"] == "AcoustID Mid Artist"
+    assert top["candidate_album"] == "Gemini Mid Album"
+    assert top["candidate_genres"] == ["Indie"]
+    assert top["candidate_year"] == 2015
+    assert top["score_breakdown"]["gemini_enriched"] is True
+    assert top["score_breakdown"]["mb_enriched"] is False
+
+
+def test_acoustid_plus_musicbrainz_auto_tag_records_per_field_provenance(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "track.mp3", frames=120)
+    yt_thumb = "https://img.youtube.com/vi/ytam/hqdefault.jpg"
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytam", file_path="track.mp3", source="youtube",
+            status="active", position=1, raw_yt_thumbnail=yt_thumb,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.94, "rec-mb-1", "Raw AcoustID Title", "Raw AcoustID Artist")],
+    )
+
+    yt_jpeg = make_jpeg_bytes(640, 360, color=(20, 40, 200))
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        if "/recording/rec-mb-1" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "id": "rec-mb-1",
+                    "title": "MB Canonical Title",
+                    "length": 180000,
+                    "artist-credit": [{"artist": {"name": "MB Canonical Artist"}}],
+                    "genres": [{"name": "electronic"}],
+                    "releases": [
+                        {
+                            "id": "rel-mb-1",
+                            "title": "MB Album",
+                            "status": "Official",
+                            "date": "2020-05-01",
+                            "release-group": {"id": "rg-mb-1", "primary-type": "Album"},
+                        }
+                    ],
+                },
+            )
+        if url == yt_thumb:
+            return MagicMock(status_code=200, content=yt_jpeg)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+
+    status = enrich_track(
+        db,
+        db.get_track(tid),
+        yt_meta={"title": "YT Title", "genres": ["Dance"], "thumbnail": yt_thumb},
+        session=sess,
+    )
+    assert status == "auto_tagged"
+    updated = db.get_track(tid)
+    assert updated["enrichment_source"] == "acoustid"
+    assert updated["enrichment_provenance"] == {
+        "match": "acoustid",
+        "providers": ["acoustid", "musicbrainz", "youtube"],
+        "fields": {
+            "title": "musicbrainz",
+            "artist": "musicbrainz",
+            "album": "musicbrainz",
+            "year": "musicbrainz",
+            "genres": ["youtube", "musicbrainz"],
+            "cover": "youtube",
+        },
+    }
+
+
+def test_fallback_only_records_youtube_provenance(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+) -> None:
+    make_mp3(lib_dir / "Artist - Fallback Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytfb", file_path="Artist - Fallback Song.mp3", source="youtube",
+            status="active", position=1, raw_yt_title="Artist - Fallback Song",
+        )
+
+    status = enrich_track(db, db.get_track(tid), session=_no_mb_session())
+    assert status == "fallback_only"
+    updated = db.get_track(tid)
+    assert updated["enrichment_source"] == "youtube"
+    assert updated["enrichment_provenance"] == {
+        "match": "youtube",
+        "providers": ["youtube"],
+        "fields": {
+            "title": "youtube",
+            "artist": "youtube",
+            "album": None,
+            "year": None,
+            "genres": [],
+            "cover": None,
+        },
+    }
+

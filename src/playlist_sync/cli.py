@@ -36,8 +36,11 @@ from playlist_sync.config import (
 from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
 from playlist_sync.enrich import (
     AcoustIDSetupError,
+    build_provenance,
     enrich_tracks_batch,
+    merge_genre_sources,
     resolve_cover_art,
+    resolve_cover_art_with_source,
     validate_acoustid_setup,
 )
 from playlist_sync.export import execute_export_plan, prepare_export_plan
@@ -56,6 +59,23 @@ app = typer.Typer(
 )
 console = Console()
 logger = logging.getLogger("playlist_sync.cli")
+_DEFAULT_RESOLVE_COVER_ART = resolve_cover_art
+
+
+def _existing_field_sources(track: dict[str, Any], mp3_info: dict[str, Any]) -> dict[str, Any]:
+    """Return existing per-field sources for a track, inferring from track/MP3 if absent."""
+    prov = track.get("enrichment_provenance")
+    if isinstance(prov, dict) and isinstance(prov.get("fields"), dict):
+        return dict(prov["fields"])
+    default_src = "youtube" if track.get("source") == "youtube" else "existing_tags"
+    return {
+        "title": default_src if (track.get("title") or mp3_info.get("title")) else None,
+        "artist": default_src if (track.get("artist") or mp3_info.get("artist")) else None,
+        "album": default_src if (track.get("album") or mp3_info.get("album")) else None,
+        "year": default_src if (track.get("release_year") or mp3_info.get("release_year")) else None,
+        "genres": [default_src] if (track.get("genres") or mp3_info.get("genres")) else [],
+        "cover": "existing_tags" if mp3_info.get("has_art") else None,
+    }
 
 
 def _open_db(ctx: typer.Context) -> LibraryDB:
@@ -508,6 +528,8 @@ def review(ctx: typer.Context) -> None:
                 provider_label = (
                     "acoustid+musicbrainz"
                     if provider == "acoustid" and breakdown.get("mb_enriched")
+                    else "acoustid+gemini"
+                    if provider == "acoustid" and breakdown.get("gemini_enriched")
                     else provider
                 )
                 score_label = (
@@ -539,27 +561,102 @@ def review(ctx: typer.Context) -> None:
 
             if choice.isdigit() and 1 <= int(choice) <= len(cands):
                 cand = cands[int(choice) - 1]
-                final_title = sanitize_metadata_text(
-                    cand.get("candidate_title") or track.get("title") or ""
-                ) or (track.get("title") or "")
-                final_artist = sanitize_metadata_text(
-                    cand.get("candidate_artist") or track.get("artist") or ""
-                ) or (track.get("artist") or "")
-                # Merge unknown/missing candidate fields with current tags rather than clearing them.
-                final_album = sanitize_metadata_text(
-                    cand.get("candidate_album") or track.get("album") or ""
-                )
-                final_genres = normalize_genres(
-                    (track.get("genres") or []) + (cand.get("candidate_genres") or [])
-                )
-                final_year = cand.get("candidate_year") or track.get("release_year")
-                mp3_info = read_mp3_info(mp3_path)
+                cand_provider = cand["provider"]
                 breakdown = cand.get("score_breakdown") or {}
-                cover = resolve_cover_art(
-                    mp3_info,
-                    cand.get("cover_art_url"),
-                    track.get("raw_yt_thumbnail"),
-                    fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
+                cand_fs = breakdown.get("field_sources") or {}
+                default_cand_src = (
+                    "musicbrainz"
+                    if cand_provider == "acoustid" and breakdown.get("mb_enriched")
+                    else cand_provider
+                )
+                mp3_info = read_mp3_info(mp3_path)
+                prev_fields = _existing_field_sources(track, mp3_info)
+
+                cand_title = sanitize_metadata_text(cand.get("candidate_title") or "")
+                final_title = cand_title or (track.get("title") or "")
+                title_src = (
+                    (cand_fs.get("title") or default_cand_src)
+                    if cand_title
+                    else prev_fields.get("title")
+                )
+
+                cand_artist = sanitize_metadata_text(cand.get("candidate_artist") or "")
+                final_artist = cand_artist or (track.get("artist") or "")
+                artist_src = (
+                    (cand_fs.get("artist") or default_cand_src)
+                    if cand_artist
+                    else prev_fields.get("artist")
+                )
+
+                # Merge unknown/missing candidate fields with current tags rather than clearing them.
+                cand_album = sanitize_metadata_text(cand.get("candidate_album") or "")
+                final_album = cand_album or (track.get("album") or "")
+                album_src = (
+                    (cand_fs.get("album") or default_cand_src)
+                    if cand_album
+                    else (prev_fields.get("album") if final_album else None)
+                )
+
+                final_genres, genre_sources = merge_genre_sources(
+                    (
+                        track.get("genres") or [],
+                        prev_fields.get("genres")
+                        or ("youtube" if track.get("source") == "youtube" else "existing_tags"),
+                    ),
+                    (
+                        cand.get("candidate_genres") or [],
+                        cand_fs.get("genres") or default_cand_src,
+                    ),
+                )
+
+                cand_year = cand.get("candidate_year")
+                final_year = cand_year or track.get("release_year")
+                year_src = (
+                    (cand_fs.get("year") or default_cand_src)
+                    if cand_year
+                    else (prev_fields.get("year") if final_year else None)
+                )
+
+                if resolve_cover_art is _DEFAULT_RESOLVE_COVER_ART:
+                    cover, cover_source = resolve_cover_art_with_source(
+                        mp3_info,
+                        cand.get("cover_art_url"),
+                        track.get("raw_yt_thumbnail"),
+                        fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
+                    )
+                else:
+                    cover = resolve_cover_art(
+                        mp3_info,
+                        cand.get("cover_art_url"),
+                        track.get("raw_yt_thumbnail"),
+                        fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
+                    )
+                    if mp3_info.get("has_art"):
+                        cover_source = "existing_tags"
+                    elif cover:
+                        cover_source = (
+                            "musicbrainz"
+                            if (cand.get("cover_art_url") or breakdown.get("fallback_cover_art_url"))
+                            else "youtube"
+                        )
+                    else:
+                        cover_source = None
+
+                gemini_model = breakdown.get("gemini_model") or (
+                    breakdown.get("model") if cand_provider == "gemini" else None
+                )
+                provenance = build_provenance(
+                    cand_provider,
+                    {
+                        "title": title_src if final_title else None,
+                        "artist": artist_src if final_artist else None,
+                        "album": album_src if final_album else None,
+                        "year": year_src if final_year else None,
+                        "genres": genre_sources,
+                        "cover": cover_source,
+                    },
+                    extra_providers=breakdown.get("merged_providers"),
+                    gemini_model=gemini_model,
                 )
 
                 write_mp3_tags(
@@ -583,6 +680,8 @@ def review(ctx: typer.Context) -> None:
                         release_year=final_year,
                         enrichment_status="reviewed",
                         enrichment_confidence=cand["score"],
+                        enrichment_source=cand_provider,
+                        enrichment_provenance=provenance,
                         tags_locked=1,
                     )
                 changed = True
@@ -598,6 +697,18 @@ def review(ctx: typer.Context) -> None:
                         default=", ".join(track.get("genres") or []),
                         console=console,
                     )
+                )
+                prev_fields = _existing_field_sources(track, read_mp3_info(mp3_path))
+                provenance = build_provenance(
+                    "manual",
+                    {
+                        "title": "manual" if new_title.strip() else None,
+                        "artist": "manual" if new_artist.strip() else None,
+                        "album": "manual" if new_album.strip() else None,
+                        "year": prev_fields.get("year") if track.get("release_year") else None,
+                        "genres": ["manual"] if new_genres else [],
+                        "cover": prev_fields.get("cover"),
+                    },
                 )
                 write_mp3_tags(
                     mp3_path,
@@ -616,6 +727,8 @@ def review(ctx: typer.Context) -> None:
                         album=new_album.strip() or None,
                         genres=new_genres,
                         enrichment_status="reviewed",
+                        enrichment_source="manual",
+                        enrichment_provenance=provenance,
                         tags_locked=1,
                     )
                 changed = True
@@ -902,16 +1015,31 @@ def tag(
         )
 
         updates: dict[str, Any] = {"tags_locked": 1 if lock else 0}
+        edited_any = any(x is not None for x in (title, artist, album, genres, year, art))
+        fields = _existing_field_sources(track, read_mp3_info(mp3_path)) if edited_any else {}
         if title is not None:
-            updates["title"] = title.strip() or None
+            cleaned_title = title.strip() or None
+            updates["title"] = cleaned_title
+            fields["title"] = "manual" if cleaned_title else None
         if artist is not None:
-            updates["artist"] = artist.strip() or None
+            cleaned_artist = artist.strip() or None
+            updates["artist"] = cleaned_artist
+            fields["artist"] = "manual" if cleaned_artist else None
         if album is not None:
-            updates["album"] = album.strip() or None
+            cleaned_album = album.strip() or None
+            updates["album"] = cleaned_album
+            fields["album"] = "manual" if cleaned_album else None
         if genres is not None:
             updates["genres"] = genres
+            fields["genres"] = ["manual"] if genres else []
         if year is not None:
             updates["release_year"] = year
+            fields["year"] = "manual"
+        if art is not None and cover_bytes is not None:
+            fields["cover"] = "manual"
+        if edited_any:
+            updates["enrichment_source"] = "manual"
+            updates["enrichment_provenance"] = build_provenance("manual", fields)
         if lock:
             updates["enrichment_status"] = "reviewed"
 

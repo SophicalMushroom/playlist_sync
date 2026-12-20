@@ -320,15 +320,21 @@ Tier 2 — Optional AcoustID audio fingerprint (when acoustid_api_key is configu
   -> requires `fpcalc` + `fingerprint` extra (fails loudly with install instructions if missing)
   -> follow-up MusicBrainz recording lookup (`/ws/2/recording/{mbid}`) for album, year, genres,
      duration, and Cover Art Archive URLs (top 1 hit if >= 0.88, or top 3 unique MBIDs if >= 0.60)
-       ├── High confidence (>= confidence_auto) -> auto_tagged (skips Tiers 3 & 4; even if MB
-       │                                           recording lookup errors, auto-tags with AcoustID
-       │                                           title/artist + Tier 1 fallbacks)
+       ├── High confidence (>= confidence_auto) -> auto_tagged (skips Tier 3; if MB recording
+       │                                           lookup failed and Gemini is enabled, sends
+       │                                           AcoustID title/artist to Tier 4 to backfill
+       │                                           missing album/genres/year while keeping
+       │                                           AcoustID title/artist as final)
        └── Below auto threshold / miss / error  -> proceed to Tier 3
 Tier 3 — MusicBrainz text search (+ Cover Art Archive), merged & deduplicated with Tier 2 by MBID
        ├── High confidence (>= confidence_auto) -> auto_tagged (skips Tier 4)
        └── Below auto threshold / miss / error  -> proceed to Tier 4
-Tier 4 — Optional Gemini AI fallback (batched up to 50 tracks; always queued for review)
+Tier 4 — Optional Gemini AI fallback (batched up to 50 tracks; also backfills missing
+         album/genres/year for AcoustID hits whose MusicBrainz lookup failed)
 Tier 5 — Finalize ID3 + SQLite:
+       ├── Gemini match on unenriched AcoustID  -> pending_review (`acoustid+gemini` first,
+       │   (>= confidence_review)                  keeping AcoustID title/artist + Gemini
+       │                                           album/genres/year)
        ├── Gemini match                         -> pending_review (Gemini first + top 3 catalog)
        ├── Best catalog >= confidence_review    -> pending_review (top 3 catalog; enriched AcoustID
        │                                           candidates shown as `acoustid+musicbrainz`)
@@ -360,7 +366,7 @@ playlist-sync enrich --recheck-fallbacks
 
 ### Optional Gemini fallback enrichment
 
-When MusicBrainz/AcoustID don't reach the automatic-tag confidence threshold, `playlist-sync` can optionally ask Google's Gemini API to identify the track from its (possibly messy) filename, cleaned title, and artist guesses — useful for poorly tagged uploads where the catalog search comes up empty or ambiguous. This is **off by default** and only runs once a Gemini API key is configured:
+When MusicBrainz/AcoustID don't reach the automatic-tag confidence threshold — or when AcoustID finds a match whose MusicBrainz recording lookup fails — `playlist-sync` can optionally ask Google's Gemini API to identify the track (returning title, artists, album, genres, and `release_year`) — useful for poorly tagged uploads or filling in missing catalog fields. For unenriched AcoustID hits, Gemini is given AcoustID's title and artist, AcoustID's title and artist are kept as final, and Gemini is only used to backfill missing `album`, `genres`, and `release_year` (without overwriting existing local/YouTube fields). This is **off by default** and only runs once a Gemini API key is configured:
 
 ```bash
 # Enable: set an API key (get one from https://aistudio.google.com/apikey)
@@ -382,5 +388,5 @@ Notes:
 - The key is stored as **plaintext** in the library's `.playlist_sync.db`; it is masked in `playlist-sync config` output and never written to logs or error messages, but anyone who can read/copy/back up the database file can read it. Treat library backups accordingly.
 - `sync`, `enrich`, and multi-file `add` batch unresolved tracks in each chunk into Gemini requests of up to ~50 tracks to stay well under the free tier's per-minute request limit. If a batch exhausts its retries (e.g. HTTP `429`/`503`), the Gemini circuit breaker opens for the rest of the run — skipping remaining batches and marking those unresolved tracks `fallback_retry` instead of repeatedly retrying.
 - Only the filename, a cleaned title/artist guess, and existing tags are sent — never the full file path, a YouTube URL, the raw uploader name, or audio. Gemini is asked to answer purely from its own knowledge (no web browsing/search grounding) and to say so when it doesn't recognize a song rather than guessing.
-- Every Gemini match is queued for review like any other uncertain match — its confidence is self-reported by the model and is never compared with MusicBrainz/AcoustID scores. Gemini candidates are listed first in `playlist-sync review` and labeled `(unverified)`.
+- Except when backfilling missing `album`/`genres`/`release_year` for a high-confidence AcoustID hit whose MusicBrainz lookup failed (which still `auto_tagged`s with AcoustID's title and artist, even if Gemini errors or returns `not_found`), every Gemini match is queued for review like any other uncertain match — its confidence is self-reported by the model and is never compared with MusicBrainz/AcoustID scores. Standalone Gemini candidates are listed first in `playlist-sync review` and labeled `(unverified)`, while AcoustID hits enriched by Gemini are shown as `acoustid+gemini`.
 - `gemini-4-helium` is currently free of charge on the Gemini API free tier and supports structured JSON output (verified against https://ai.google.dev/gemini-api/docs/pricing and https://ai.google.dev/gemini-api/docs/rate-limits at the time of writing). Google's free tier terms may permit using submitted content to improve their products, and free-tier eligibility is not a guarantee you won't be billed — check your Google Cloud project's billing and quota settings. Model names, pricing, and rate limits can change over time; `playlist-sync` cannot enforce or verify your Google billing configuration for you.

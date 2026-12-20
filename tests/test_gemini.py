@@ -50,17 +50,48 @@ def test_query_gemini_batch_sends_key_only_in_header() -> None:
     items = [_make_input("1")]
     session = MagicMock()
     session.post.return_value = _gemini_response(
-        [{"item_id": "1", "match_status": "match", "title": "Real Song", "artists": ["Real Artist"], "confidence": 0.9}]
+        [
+            {
+                "item_id": "1",
+                "match_status": "match",
+                "title": "Real Song",
+                "artists": ["Real Artist"],
+                "album": "Real Album",
+                "genres": ["Synthpop"],
+                "release_year": 1988,
+                "confidence": 0.9,
+            }
+        ]
     )
 
     results = query_gemini_batch(items, api_key="secret-key", session=session)
 
     assert results["1"].title == "Real Song"
+    assert results["1"].album == "Real Album"
+    assert results["1"].genres == ["Synthpop"]
+    assert results["1"].release_year == 1988
     assert results["1"].confidence == 0.9
     call = session.post.call_args
     assert call.kwargs["headers"]["x-goog-api-key"] == "secret-key"
     url = call.args[0] if call.args else call.kwargs.get("url", "")
     assert "secret-key" not in url
+
+
+def test_query_gemini_batch_ignores_invalid_release_year_without_dropping_match() -> None:
+    items = [_make_input("1"), _make_input("2"), _make_input("3")]
+    session = MagicMock()
+    session.post.return_value = _gemini_response(
+        [
+            {"item_id": "1", "match_status": "match", "title": "A", "release_year": "1999"},
+            {"item_id": "2", "match_status": "match", "title": "B", "release_year": True},
+            {"item_id": "3", "match_status": "match", "title": "C", "release_year": 999},
+        ]
+    )
+
+    results = query_gemini_batch(items, api_key="k", session=session)
+
+    assert set(results.keys()) == {"1", "2", "3"}
+    assert all(results[i].release_year is None for i in ("1", "2", "3"))
 
 
 def test_query_gemini_batch_rejects_malformed_items_without_raising() -> None:
