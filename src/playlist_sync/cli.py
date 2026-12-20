@@ -34,7 +34,12 @@ from playlist_sync.config import (
     save_default_library,
 )
 from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
-from playlist_sync.enrich import enrich_tracks_batch, resolve_cover_art
+from playlist_sync.enrich import (
+    AcoustIDSetupError,
+    enrich_tracks_batch,
+    resolve_cover_art,
+    validate_acoustid_setup,
+)
 from playlist_sync.export import execute_export_plan, prepare_export_plan
 from playlist_sync.gemini import DEFAULT_GEMINI_MODEL
 from playlist_sync.migrate import execute_migration_plan, prepare_migration_plan
@@ -187,13 +192,17 @@ def init(
         console.print("Fetching playlist from YouTube…")
         plan = prepare_sync_plan(db)
         console.print(f"Downloading [bold]{len(plan.to_download)}[/bold] track(s)…")
-        result = execute_sync_plan(
-            db,
-            plan,
-            enrich_new=not no_enrich,
-            use_gemini=not no_gemini,
-            progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] {t}"),
-        )
+        try:
+            result = execute_sync_plan(
+                db,
+                plan,
+                enrich_new=not no_enrich,
+                use_gemini=not no_gemini,
+                progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] {t}"),
+            )
+        except AcoustIDSetupError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1)
         _print_bullet_section("Downloaded", result.added, "green")
         _print_bullet_section("Errors", result.errors, "red")
         _notify_pending_reviews(db)
@@ -344,13 +353,17 @@ def sync(
                 raise typer.Abort()
 
         console.print("\nApplying sync…")
-        result = execute_sync_plan(
-            db,
-            plan,
-            enrich_new=not no_enrich,
-            use_gemini=not no_gemini,
-            progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] Downloading: {t}"),
-        )
+        try:
+            result = execute_sync_plan(
+                db,
+                plan,
+                enrich_new=not no_enrich,
+                use_gemini=not no_gemini,
+                progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] Downloading: {t}"),
+            )
+        except AcoustIDSetupError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1)
 
         console.print(
             f"\n[bold green]Sync finished:[/bold green] "
@@ -428,6 +441,13 @@ def enrich(
             }.get(status, status)
             console.print(f"  [{seen}/{len(queue)}] {badge} {label}")
 
+        if not offline:
+            try:
+                validate_acoustid_setup(db.get_setting("acoustid_api_key", "") or "")
+            except AcoustIDSetupError as exc:
+                console.print(f"[red]Error:[/red] {exc}")
+                raise typer.Exit(code=1)
+
         try:
             enrich_tracks_batch(
                 db,
@@ -437,6 +457,9 @@ def enrich(
                 offline=offline,
                 progress_cb=_progress,
             )
+        except AcoustIDSetupError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1)
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted — progress saved so far.[/yellow]")
 
@@ -481,6 +504,12 @@ def review(ctx: typer.Context) -> None:
                 cdur = cand.get("candidate_duration_sec")
                 cdur_str = f"{int(cdur // 60)}:{int(cdur % 60):02d}" if cdur else "?"
                 provider = cand.get("provider") or "?"
+                breakdown = cand.get("score_breakdown") or {}
+                provider_label = (
+                    "acoustid+musicbrainz"
+                    if provider == "acoustid" and breakdown.get("mb_enriched")
+                    else provider
+                )
                 score_label = (
                     f"Score: {cand['score']:.2f} (unverified)"
                     if provider == "gemini"
@@ -489,7 +518,7 @@ def review(ctx: typer.Context) -> None:
                 console.print(
                     f"  [cyan][{c_idx}][/cyan] [bold]{cand.get('candidate_title')}[/bold] — "
                     f"{cand.get('candidate_artist') or '?'}  "
-                    f"[dim]| Provider: {provider} "
+                    f"[dim]| Provider: {provider_label} "
                     f"| Album: {cand.get('candidate_album') or '-'} "
                     f"| Genres: {', '.join(cand.get('candidate_genres') or []) or '-'} "
                     f"({cand.get('candidate_year') or '-'}) | Dur: {cdur_str} | {score_label}[/dim]"
@@ -525,8 +554,12 @@ def review(ctx: typer.Context) -> None:
                 )
                 final_year = cand.get("candidate_year") or track.get("release_year")
                 mp3_info = read_mp3_info(mp3_path)
+                breakdown = cand.get("score_breakdown") or {}
                 cover = resolve_cover_art(
-                    mp3_info, cand.get("cover_art_url"), track.get("raw_yt_thumbnail")
+                    mp3_info,
+                    cand.get("cover_art_url"),
+                    track.get("raw_yt_thumbnail"),
+                    fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
                 )
 
                 write_mp3_tags(
@@ -676,6 +709,13 @@ def add(
 ) -> None:
     """Add one or more local MP3 files into the master library."""
     with _open_db(ctx) as db:
+        if not no_enrich:
+            try:
+                validate_acoustid_setup(db.get_setting("acoustid_api_key", "") or "")
+            except AcoustIDSetupError as exc:
+                console.print(f"[red]Error:[/red] {exc}")
+                raise typer.Exit(code=1)
+
         for f in files:
             if f.suffix.lower() != ".mp3":
                 console.print(f"[red]Only .mp3 files are supported:[/red] {f}")
@@ -760,7 +800,11 @@ def add(
         pending_reviews = 0
         if not no_enrich and added_track_ids:
             rows = [r for r in (db.get_track(tid) for tid in added_track_ids) if r]
-            statuses = enrich_tracks_batch(db, rows, use_gemini=not no_gemini)
+            try:
+                statuses = enrich_tracks_batch(db, rows, use_gemini=not no_gemini)
+            except AcoustIDSetupError as exc:
+                console.print(f"[red]Error:[/red] {exc}")
+                raise typer.Exit(code=1)
             pending_reviews = sum(1 for s in statuses.values() if s == "pending_review")
 
         write_m3u8(db)

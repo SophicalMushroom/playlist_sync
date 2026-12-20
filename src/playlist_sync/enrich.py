@@ -1,4 +1,4 @@
-"""Tiered metadata enrichment pipeline: YouTube / AcoustID -> Clean -> MusicBrainz -> Gemini -> ID3."""
+"""Tiered metadata enrichment pipeline: YouTube/ID3/filename -> Clean -> AcoustID+MB -> MB Search -> Gemini -> ID3."""
 
 from __future__ import annotations
 
@@ -60,13 +60,42 @@ class RateLimiter:
 
 
 _mb_limiter = RateLimiter(1.1)
+_acoustid_limiter = RateLimiter(0.4)
 
 MB_CIRCUIT_BREAKER_THRESHOLD = 3
+ACOUSTID_CIRCUIT_BREAKER_THRESHOLD = 3
 GEMINI_CIRCUIT_BREAKER_THRESHOLD = 1
 
 DEFAULT_DURATION_TOLERANCE_SEC = 60.0
 # Score lost when the duration gap reaches the tolerance; scales linearly from 0
 DURATION_PENALTY_MAX = 0.25
+
+
+class AcoustIDSetupError(RuntimeError):
+    """Raised when acoustid_api_key is configured but fpcalc or pyacoustid is unavailable."""
+
+
+def validate_acoustid_setup(api_key: str) -> None:
+    """Validate AcoustID prerequisites when an API key is configured.
+
+    No-op when *api_key* is empty. Raises AcoustIDSetupError with install instructions
+    if ``fpcalc`` is missing from PATH or ``pyacoustid`` is not installed.
+    """
+    if not (api_key or "").strip():
+        return
+    missing: list[str] = []
+    if not shutil.which("fpcalc"):
+        missing.append("Chromaprint ('fpcalc' on PATH)")
+    try:
+        import acoustid  # noqa: F401  # type: ignore[import-not-found]
+    except ImportError:
+        missing.append("pyacoustid (install with 'uv sync --extra fingerprint')")
+    if missing:
+        raise AcoustIDSetupError(
+            "AcoustID API key is configured, but required dependency is missing: "
+            + " and ".join(missing)
+            + ". Install the missing dependency, or clear 'acoustid_api_key' / run with --offline."
+        )
 
 
 @dataclass
@@ -191,6 +220,113 @@ def _pick_mb_release(releases: list[dict[str, Any]]) -> Optional[dict[str, Any]]
     return sorted(releases, key=_rank)[0]
 
 
+def _mb_get_json(
+    url: str,
+    *,
+    label: str,
+    max_attempts: int,
+    session: requests.Session,
+) -> Optional[dict[str, Any]]:
+    """Perform a rate-limited MusicBrainz GET with HTTP 503 retry logic.
+
+    Returns parsed JSON on HTTP 200, or ``None`` on clean misses (404 / other non-200).
+    Raises on exhausted 503, 429, 5xx, network errors, or invalid JSON.
+    """
+    if max_attempts < 1:
+        raise ValueError("MusicBrainz attempts must be at least 1")
+
+    for attempt in range(max_attempts):
+        _mb_limiter.wait()
+        try:
+            resp = session.get(
+                url,
+                headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"},
+                timeout=12,
+            )
+        except requests.RequestException as exc:
+            logger.warning("MusicBrainz request error for '%s': %s", label, exc)
+            raise
+
+        if resp.status_code != 503:
+            break
+        if attempt == max_attempts - 1:
+            raise requests.HTTPError(
+                f"MusicBrainz returned HTTP 503 after {max_attempts} attempt(s) for '{label}'; try again later",
+                response=resp,
+            )
+        delay = 2 ** (attempt + 1)
+        logger.warning("MusicBrainz returned HTTP 503 for '%s'; retrying in %s seconds", label, delay)
+        time.sleep(delay)
+
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise requests.HTTPError(
+            f"MusicBrainz returned HTTP {resp.status_code} for '{label}'; try again later",
+            response=resp,
+        )
+    if resp.status_code != 200:
+        logger.warning("MusicBrainz returned HTTP %s for '%s'", resp.status_code, label)
+        return None
+    try:
+        return resp.json()
+    except ValueError as exc:
+        logger.warning("MusicBrainz JSON error for '%s': %s", label, exc)
+        raise
+
+
+def _extract_mb_release_fields(rec: dict[str, Any]) -> dict[str, Any]:
+    """Extract canonical release, year, genres, duration, and CAA URLs from an MB recording."""
+    rel = _pick_mb_release(rec.get("releases") or [])
+    rel_id = rel.get("id") if rel else None
+    rel_title = rel.get("title") if rel else None
+    rg = (rel or {}).get("release-group") or {}
+    rg_id = rg.get("id")
+    rel_date = str((rel or {}).get("date") or rg.get("first-release-date") or "")
+    rel_year = int(rel_date[:4]) if len(rel_date) >= 4 and rel_date[:4].isdigit() else None
+    raw_genres = rec.get("genres") or rec.get("tags") or []
+    if isinstance(raw_genres, str):
+        raw_genres = [raw_genres]
+    mb_genres = normalize_genres(
+        [
+            value if isinstance(value, str) else value.get("name")
+            for value in raw_genres
+            if isinstance(value, (str, dict))
+        ]
+    )
+    rec_dur = (rec["length"] / 1000.0) if rec.get("length") else None
+    return {
+        "mb_release_id": rel_id,
+        "candidate_album": rel_title,
+        "candidate_genres": mb_genres,
+        "candidate_year": rel_year,
+        "candidate_duration_sec": rec_dur,
+        "cover_art_url": f"{CAA_BASE_URL}/release/{rel_id}/front-500" if rel_id else None,
+        "fallback_cover_art_url": (
+            f"{CAA_BASE_URL}/release-group/{rg_id}/front-500" if rg_id else None
+        ),
+    }
+
+
+def lookup_musicbrainz_recording(
+    recording_id: str,
+    *,
+    max_attempts: int = DEFAULT_MUSICBRAINZ_ATTEMPTS,
+    session: Optional[requests.Session] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch canonical recording metadata (artists, releases, release-groups, genres, tags) by MBID."""
+    if max_attempts < 1:
+        raise ValueError("MusicBrainz attempts must be at least 1")
+    mbid = (recording_id or "").strip()
+    if not mbid:
+        return None
+    encoded_id = urllib.parse.quote(mbid, safe="")
+    url = (
+        f"{MB_BASE_URL}/recording/{encoded_id}"
+        "?inc=artists+releases+release-groups+genres+tags&fmt=json"
+    )
+    sess = session or requests.Session()
+    return _mb_get_json(url, label=f"recording {mbid}", max_attempts=max_attempts, session=sess)
+
+
 def search_musicbrainz(
     title: str,
     artists: list[str],
@@ -215,39 +351,9 @@ def search_musicbrainz(
 
     url = f"{MB_BASE_URL}/recording/?query={urllib.parse.quote(lucene_query)}&fmt=json&limit=8"
     sess = session or requests.Session()
-
-    for attempt in range(max_attempts):
-        _mb_limiter.wait()
-        try:
-            resp = sess.get(url, headers={"User-Agent": MB_USER_AGENT, "Accept": "application/json"}, timeout=12)
-        except requests.RequestException as exc:
-            logger.warning("MusicBrainz request error for '%s': %s", title, exc)
-            raise
-
-        if resp.status_code != 503:
-            break
-        if attempt == max_attempts - 1:
-            raise requests.HTTPError(
-                f"MusicBrainz returned HTTP 503 after {max_attempts} attempt(s) for '{title}'; try again later",
-                response=resp,
-            )
-        delay = 2 ** (attempt + 1)
-        logger.warning("MusicBrainz returned HTTP 503 for '%s'; retrying in %s seconds", title, delay)
-        time.sleep(delay)
-
-    if resp.status_code == 429 or resp.status_code >= 500:
-        raise requests.HTTPError(
-            f"MusicBrainz returned HTTP {resp.status_code} for '{title}'; try again later",
-            response=resp,
-        )
-    if resp.status_code != 200:
-        logger.warning("MusicBrainz returned HTTP %s for '%s'", resp.status_code, title)
+    payload = _mb_get_json(url, label=title, max_attempts=max_attempts, session=sess)
+    if not payload:
         return []
-    try:
-        payload = resp.json()
-    except ValueError as exc:
-        logger.warning("MusicBrainz JSON error for '%s': %s", title, exc)
-        raise
 
     candidates: list[dict[str, Any]] = []
     for rec in payload.get("recordings") or []:
@@ -268,34 +374,22 @@ def search_musicbrainz(
         if score <= 0.0:
             continue
 
-        rel = _pick_mb_release(rec.get("releases") or [])
-        rel_id = rel.get("id") if rel else None
-        rel_title = rel.get("title") if rel else None
-        rel_date = str((rel or {}).get("date") or "")
-        rel_year = int(rel_date[:4]) if len(rel_date) >= 4 and rel_date[:4].isdigit() else None
-        raw_genres = rec.get("genres") or rec.get("tags") or []
-        if isinstance(raw_genres, str):
-            raw_genres = [raw_genres]
-        mb_genres = normalize_genres(
-            [
-                value if isinstance(value, str) else value.get("name")
-                for value in raw_genres
-                if isinstance(value, (str, dict))
-            ]
-        )
+        rel_fields = _extract_mb_release_fields(rec)
+        if rel_fields["fallback_cover_art_url"]:
+            breakdown["fallback_cover_art_url"] = rel_fields["fallback_cover_art_url"]
 
         candidates.append(
             {
                 "provider": "musicbrainz",
                 "mb_recording_id": rec.get("id"),
-                "mb_release_id": rel_id,
+                "mb_release_id": rel_fields["mb_release_id"],
                 "candidate_title": rec_title,
                 "candidate_artist": rec_artist_str,
-                "candidate_album": rel_title,
-                "candidate_genres": mb_genres,
-                "candidate_year": rel_year,
+                "candidate_album": rel_fields["candidate_album"],
+                "candidate_genres": rel_fields["candidate_genres"],
+                "candidate_year": rel_fields["candidate_year"],
                 "candidate_duration_sec": rec_dur,
-                "cover_art_url": f"{CAA_BASE_URL}/release/{rel_id}/front-500" if rel_id else None,
+                "cover_art_url": rel_fields["cover_art_url"],
                 "score": score,
                 "score_breakdown": breakdown,
             }
@@ -310,59 +404,212 @@ def lookup_acoustid(
     api_key: str,
     duration_sec: Optional[float] = None,
 ) -> list[dict[str, Any]]:
-    """Optional Chromaprint/AcoustID audio fingerprint lookup when fpcalc + key are present."""
-    if not api_key or not shutil.which("fpcalc"):
+    """Chromaprint/AcoustID audio fingerprint lookup.
+
+    Raises AcoustIDSetupError if *api_key* is set but ``fpcalc`` or ``pyacoustid`` is missing.
+    Returns ``[]`` on corrupt/unreadable audio (FingerprintGenerationError) without raising.
+    Propagates API/network errors so callers can record retryable failures and circuit-break.
+    """
+    if not (api_key or "").strip():
         return []
+    validate_acoustid_setup(api_key)
+    import acoustid  # type: ignore[import-not-found]
+
+    _acoustid_limiter.wait()
     try:
-        import acoustid  # type: ignore[import-not-found]
-    except ImportError:
+        results = acoustid.match(api_key, str(filepath), meta="recordings")
+    except acoustid.NoBackendError as exc:
+        raise AcoustIDSetupError(
+            "Chromaprint ('fpcalc') backend failed to run. Ensure fpcalc is installed and on PATH."
+        ) from exc
+    except acoustid.FingerprintGenerationError as exc:
+        logger.warning("AcoustID could not fingerprint %s: %s", filepath.name, exc)
         return []
 
-    try:
-        results = acoustid.match(api_key, str(filepath), meta="recordings releases")
-    except Exception as exc:
-        logger.debug("AcoustID lookup failed for %s: %s", filepath.name, exc)
-        return []
-
-    candidates: list[dict[str, Any]] = []
+    by_mbid: dict[str, dict[str, Any]] = {}
+    without_mbid: list[dict[str, Any]] = []
     for match_score, recording_id, rec_title, rec_artist in results:
-        if not rec_title:
-            continue
-        clean_title = sanitize_metadata_text(rec_title)
-        if not clean_title:
+        clean_title = sanitize_metadata_text(rec_title or "")
+        clean_mbid = (recording_id or "").strip() or None
+        # Keep title-less hits only when a recording MBID lets Tier 2 enrich them from MusicBrainz.
+        if not clean_title and not clean_mbid:
             continue
         clean_artist = sanitize_metadata_text(rec_artist or "")
-        candidates.append(
-            {
-                "provider": "acoustid",
-                "mb_recording_id": recording_id,
-                "mb_release_id": None,
-                "candidate_title": clean_title,
-                "candidate_artist": clean_artist,
-                "candidate_album": None,
-                "candidate_genres": [],
-                "candidate_year": None,
-                "candidate_duration_sec": duration_sec,
-                "cover_art_url": None,
-                "score": round(float(match_score), 4),
-                "score_breakdown": {"acoustid_score": round(float(match_score), 4)},
-            }
-        )
+        score = round(float(match_score), 4)
+        cand = {
+            "provider": "acoustid",
+            "mb_recording_id": clean_mbid,
+            "mb_release_id": None,
+            "candidate_title": clean_title,
+            "candidate_artist": clean_artist,
+            "candidate_album": None,
+            "candidate_genres": [],
+            "candidate_year": None,
+            "candidate_duration_sec": duration_sec,
+            "cover_art_url": None,
+            "score": score,
+            "score_breakdown": {"acoustid_score": score},
+        }
+        if clean_mbid:
+            prev = by_mbid.get(clean_mbid)
+            if prev is None or score > prev["score"]:
+                by_mbid[clean_mbid] = cand
+        else:
+            without_mbid.append(cand)
+
+    candidates = list(by_mbid.values()) + without_mbid
     candidates.sort(key=lambda c: c["score"], reverse=True)
     return candidates
+
+
+def _enrich_acoustid_candidates_with_mb(
+    candidates: list[dict[str, Any]],
+    *,
+    auto_threshold: float,
+    review_threshold: float,
+    mb_attempts: int,
+    session: Optional[requests.Session],
+    mb_breaker: Optional[_CircuitBreaker],
+    provider_errors: list[str],
+    track_id: Any,
+) -> list[dict[str, Any]]:
+    """Enrich top eligible AcoustID hits via MusicBrainz recording lookup."""
+    if not candidates:
+        return []
+
+    limit = 1 if candidates[0]["score"] >= auto_threshold else 3
+    enriched_count = 0
+
+    for cand in candidates:
+        mbid = cand.get("mb_recording_id")
+        if not mbid or cand["score"] < review_threshold or enriched_count >= limit:
+            continue
+        if mb_breaker is not None and mb_breaker.is_open:
+            reason = mb_breaker.last_error or "circuit breaker open"
+            provider_errors.append(f"MusicBrainz skipped (circuit breaker open: {reason})")
+            cand["score_breakdown"]["mb_enriched"] = False
+            break
+
+        enriched_count += 1
+        try:
+            rec = lookup_musicbrainz_recording(
+                mbid, max_attempts=mb_attempts, session=session
+            )
+            if mb_breaker is not None:
+                mb_breaker.record_success()
+        except Exception as exc:
+            msg = str(exc)
+            logger.warning(
+                "MusicBrainz recording lookup failed for track #%s (mbid=%s): %s",
+                track_id,
+                mbid,
+                msg,
+            )
+            provider_errors.append(f"MusicBrainz: {msg}")
+            if mb_breaker is not None and mb_breaker.record_failure(msg):
+                logger.warning(
+                    "MusicBrainz circuit breaker opened after %d consecutive failures; "
+                    "skipping MusicBrainz for remaining tracks in this run",
+                    mb_breaker.threshold,
+                )
+            cand["score_breakdown"]["mb_enriched"] = False
+            continue
+
+        if not rec:
+            cand["score_breakdown"]["mb_enriched"] = False
+            continue
+
+        rel_fields = _extract_mb_release_fields(rec)
+        cand.update(
+            {
+                "mb_release_id": rel_fields["mb_release_id"],
+                "candidate_album": rel_fields["candidate_album"],
+                "candidate_genres": rel_fields["candidate_genres"],
+                "candidate_year": rel_fields["candidate_year"],
+                "candidate_duration_sec": rel_fields["candidate_duration_sec"]
+                or cand.get("candidate_duration_sec"),
+                "cover_art_url": rel_fields["cover_art_url"],
+            }
+        )
+        if rel_fields["fallback_cover_art_url"]:
+            cand["score_breakdown"]["fallback_cover_art_url"] = rel_fields[
+                "fallback_cover_art_url"
+            ]
+        mb_title = sanitize_metadata_text(rec.get("title") or "")
+        if mb_title:
+            cand["candidate_title"] = mb_title
+        mb_artists = _format_mb_artist_credit(rec.get("artist-credit") or [])
+        if mb_artists:
+            cand["candidate_artist"] = sanitize_metadata_text(format_artist_tag(mb_artists))
+        cand["score_breakdown"]["mb_enriched"] = True
+
+    return [c for c in candidates if c.get("candidate_title")]
+
+
+def _merge_candidates(
+    existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Merge candidate lists, deduplicating by mb_recording_id while keeping best score & fields."""
+    by_mbid: dict[str, dict[str, Any]] = {}
+    without_mbid: list[dict[str, Any]] = []
+
+    for cand in existing + incoming:
+        mbid = (cand.get("mb_recording_id") or "").strip()
+        if not mbid:
+            without_mbid.append(cand)
+            continue
+        prev = by_mbid.get(mbid)
+        if prev is None:
+            by_mbid[mbid] = dict(cand)
+            continue
+        winner, loser = (cand, prev) if cand["score"] > prev["score"] else (prev, cand)
+        merged = dict(winner)
+        merged_breakdown = dict(loser.get("score_breakdown") or {})
+        merged_breakdown.update(winner.get("score_breakdown") or {})
+        merged["score_breakdown"] = merged_breakdown
+        for key in (
+            "mb_release_id",
+            "candidate_album",
+            "candidate_year",
+            "candidate_duration_sec",
+            "cover_art_url",
+        ):
+            if not merged.get(key) and loser.get(key):
+                merged[key] = loser[key]
+        if not merged.get("candidate_genres") and loser.get("candidate_genres"):
+            merged["candidate_genres"] = loser["candidate_genres"]
+        if not merged["score_breakdown"].get("fallback_cover_art_url") and (
+            loser.get("score_breakdown") or {}
+        ).get("fallback_cover_art_url"):
+            merged["score_breakdown"]["fallback_cover_art_url"] = loser["score_breakdown"][
+                "fallback_cover_art_url"
+            ]
+        by_mbid[mbid] = merged
+
+    merged_list = list(by_mbid.values()) + without_mbid
+    merged_list.sort(key=lambda c: c["score"], reverse=True)
+    return merged_list
+
+
+def _fallback_catalog_cover_url(cand: Optional[dict[str, Any]]) -> Optional[str]:
+    if not cand:
+        return None
+    breakdown = cand.get("score_breakdown") or {}
+    return breakdown.get("fallback_cover_art_url") or None
 
 
 def download_cover_art(
     cover_art_url: Optional[str],
     fallback_thumb_url: Optional[str],
     *,
+    fallback_catalog_cover_url: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
-    """Fetch official release cover art or fall back to center-cropped square YouTube thumbnail."""
+    """Fetch release cover art, then release-group cover art, else square-cropped YouTube thumb."""
     sess = session or requests.Session()
     headers = {"User-Agent": MB_USER_AGENT}
 
-    for url in (cover_art_url, fallback_thumb_url):
+    for url in (cover_art_url, fallback_catalog_cover_url, fallback_thumb_url):
         if not url:
             continue
         try:
@@ -381,18 +628,24 @@ def resolve_cover_art(
     catalog_cover_url: Optional[str],
     yt_thumbnail_url: Optional[str],
     *,
+    fallback_catalog_cover_url: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
     """Shared cover-art precedence rule, applied on every enrichment/review/fallback path.
 
     Priority: (1) existing embedded artwork is kept untouched; (2) otherwise the Cover Art
-    Archive cover from a MusicBrainz/AcoustID release when available; (3) otherwise the
-    cropped square YouTube thumbnail. Returns None when nothing should be written (including
-    when existing art should be left alone).
+    Archive release cover; (3) otherwise the Cover Art Archive release-group cover;
+    (4) otherwise the cropped square YouTube thumbnail. Returns None when nothing should
+    be written (including when existing art should be left alone).
     """
     if mp3_info.get("has_art"):
         return None
-    return download_cover_art(catalog_cover_url, yt_thumbnail_url, session=session)
+    return download_cover_art(
+        catalog_cover_url,
+        yt_thumbnail_url,
+        fallback_catalog_cover_url=fallback_catalog_cover_url,
+        session=session,
+    )
 
 
 @dataclass
@@ -432,13 +685,15 @@ def prepare_enrichment_context(
     fetch_yt_if_missing: bool = False,
     session: Optional[requests.Session] = None,
     mb_breaker: Optional[_CircuitBreaker] = None,
+    acoustid_breaker: Optional[_CircuitBreaker] = None,
     offline: bool = False,
 ) -> Optional[_TrackContext]:
-    """Run tiers 1-3 (source extraction, cleaning, MusicBrainz/AcoustID lookup) for one track.
+    """Run tiers 1-3 (source extraction/cleaning, AcoustID+MB lookup, MB text search) for one track.
 
     Returns None for tag-locked tracks or tracks with a missing/absent file (nothing to do).
-    Records transient MusicBrainz/AcoustID errors in ``ctx.provider_errors`` so callers can
-    still apply safe fallback tags immediately while marking the track ``fallback_retry``.
+    Raises AcoustIDSetupError if ``acoustid_api_key`` is configured online without ``fpcalc``
+    or ``pyacoustid``. Records transient provider errors in ``ctx.provider_errors`` so callers
+    can still apply safe fallback tags immediately while marking the track ``fallback_retry``.
     """
     if track.get("tags_locked"):
         return None
@@ -452,7 +707,7 @@ def prepare_enrichment_context(
     mp3_info = read_mp3_info(mp3_path)
     duration_sec = track.get("duration_sec") or mp3_info.get("duration_sec")
 
-    # Tier 1: Extract source metadata (YouTube JSON and/or existing ID3 + filename)
+    # Tier 1: Extract source metadata (YouTube JSON / DB / ID3 / filename) and clean strings
     if (
         yt_meta is None
         and fetch_yt_if_missing
@@ -481,17 +736,15 @@ def prepare_enrichment_context(
     if duration_sec is None and yt_meta:
         duration_sec = yt_meta.get("duration")
 
-    # Tier 2: Clean strings and separate Artist (including feat.) from song Title
     parsed = clean_artist_and_title(raw_title, known_artist=raw_artist)
     fallback_title = parsed.title
     fallback_artist = format_artist_tag(parsed.artists)
     alt = alternate_interpretation(raw_title, raw_artist)
 
-    # Tier 3: Query canonical music catalog (MusicBrainz, plus optional AcoustID)
     auto_threshold = db.get_float_setting("confidence_auto", 0.88)
     review_threshold = db.get_float_setting("confidence_review", 0.60)
     dur_tol = db.get_float_setting("duration_tolerance_sec", DEFAULT_DURATION_TOLERANCE_SEC)
-    acoustid_key = db.get_setting("acoustid_api_key", "") or ""
+    acoustid_key = (db.get_setting("acoustid_api_key", "") or "").strip()
     raw_mb_attempts = db.get_setting("musicbrainz_attempts")
     mb_attempts = int(raw_mb_attempts) if raw_mb_attempts is not None else DEFAULT_MUSICBRAINZ_ATTEMPTS
 
@@ -500,51 +753,82 @@ def prepare_enrichment_context(
 
     if offline:
         provider_errors.append("Offline mode: online lookups skipped")
-    elif mb_breaker is not None and mb_breaker.is_open:
-        reason = mb_breaker.last_error or "circuit breaker open"
-        provider_errors.append(f"MusicBrainz skipped (circuit breaker open: {reason})")
     else:
-        try:
-            candidates = search_musicbrainz(
-                parsed.title,
-                parsed.artists,
-                duration_sec,
-                duration_tolerance=dur_tol,
-                max_attempts=mb_attempts,
-                session=session,
-            )
-            if mb_breaker is not None:
-                mb_breaker.record_success()
-        except Exception as exc:
-            msg = str(exc)
-            logger.warning(
-                "MusicBrainz lookup failed for track #%s ('%s'): %s; continuing to next tier",
-                track["id"],
-                parsed.title,
-                msg,
-            )
-            provider_errors.append(f"MusicBrainz: {msg}")
-            if mb_breaker is not None and mb_breaker.record_failure(msg):
-                logger.warning(
-                    "MusicBrainz circuit breaker opened after %d consecutive failures; "
-                    "skipping MusicBrainz for remaining tracks in this run",
-                    mb_breaker.threshold,
-                )
+        # Tier 2: AcoustID audio fingerprint lookup + MusicBrainz recording enrichment
+        if acoustid_key:
+            validate_acoustid_setup(acoustid_key)
+            if acoustid_breaker is not None and acoustid_breaker.is_open:
+                reason = acoustid_breaker.last_error or "circuit breaker open"
+                provider_errors.append(f"AcoustID skipped (circuit breaker open: {reason})")
+            else:
+                fp_cands: list[dict[str, Any]] = []
+                try:
+                    fp_cands = lookup_acoustid(mp3_path, acoustid_key, duration_sec=duration_sec)
+                    if acoustid_breaker is not None:
+                        acoustid_breaker.record_success()
+                except AcoustIDSetupError:
+                    raise
+                except Exception as exc:
+                    msg = str(exc)
+                    logger.warning(
+                        "AcoustID lookup failed for track #%s ('%s'): %s; continuing to next tier",
+                        track["id"],
+                        parsed.title,
+                        msg,
+                    )
+                    provider_errors.append(f"AcoustID: {msg}")
+                    if acoustid_breaker is not None and acoustid_breaker.record_failure(msg):
+                        logger.warning(
+                            "AcoustID circuit breaker opened after %d consecutive failures; "
+                            "skipping AcoustID for remaining tracks in this run",
+                            acoustid_breaker.threshold,
+                        )
+                if fp_cands:
+                    candidates = _enrich_acoustid_candidates_with_mb(
+                        fp_cands,
+                        auto_threshold=auto_threshold,
+                        review_threshold=review_threshold,
+                        mb_attempts=mb_attempts,
+                        session=session,
+                        mb_breaker=mb_breaker,
+                        provider_errors=provider_errors,
+                        track_id=track["id"],
+                    )
 
-    if not offline and (not candidates or candidates[0]["score"] < auto_threshold) and acoustid_key:
-        try:
-            fp_cands = lookup_acoustid(mp3_path, acoustid_key, duration_sec=duration_sec)
-        except Exception as exc:
-            logger.warning(
-                "AcoustID lookup failed for track #%s ('%s'): %s; continuing to next tier",
-                track["id"],
-                parsed.title,
-                exc,
-            )
-            provider_errors.append(f"AcoustID: {exc}")
-            fp_cands = []
-        if fp_cands:
-            candidates = sorted(candidates + fp_cands, key=lambda c: c["score"], reverse=True)
+        # Tier 3: MusicBrainz text search when Tier 2 did not reach auto_threshold
+        if not candidates or candidates[0]["score"] < auto_threshold:
+            if mb_breaker is not None and mb_breaker.is_open:
+                reason = mb_breaker.last_error or "circuit breaker open"
+                provider_errors.append(f"MusicBrainz skipped (circuit breaker open: {reason})")
+            else:
+                try:
+                    mb_cands = search_musicbrainz(
+                        parsed.title,
+                        parsed.artists,
+                        duration_sec,
+                        duration_tolerance=dur_tol,
+                        max_attempts=mb_attempts,
+                        session=session,
+                    )
+                    if mb_breaker is not None:
+                        mb_breaker.record_success()
+                    if mb_cands:
+                        candidates = _merge_candidates(candidates, mb_cands)
+                except Exception as exc:
+                    msg = str(exc)
+                    logger.warning(
+                        "MusicBrainz lookup failed for track #%s ('%s'): %s; continuing to next tier",
+                        track["id"],
+                        parsed.title,
+                        msg,
+                    )
+                    provider_errors.append(f"MusicBrainz: {msg}")
+                    if mb_breaker is not None and mb_breaker.record_failure(msg):
+                        logger.warning(
+                            "MusicBrainz circuit breaker opened after %d consecutive failures; "
+                            "skipping MusicBrainz for remaining tracks in this run",
+                            mb_breaker.threshold,
+                        )
 
     best = candidates[0] if candidates else None
     best_score = best["score"] if best else 0.0
@@ -588,7 +872,11 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
     )
     final_year = best.get("candidate_year") or ctx.raw_year
     cover_bytes = resolve_cover_art(
-        ctx.mp3_info, best.get("cover_art_url"), ctx.fallback_thumb, session=session
+        ctx.mp3_info,
+        best.get("cover_art_url"),
+        ctx.fallback_thumb,
+        fallback_catalog_cover_url=_fallback_catalog_cover_url(best),
+        session=session,
     )
 
     write_mp3_tags(
@@ -947,8 +1235,10 @@ def enrich_tracks_batch(
     """Run tiered enrichment in chunks, persisting each chunk immediately.
 
     Processes tracks in chunks of *gemini_chunk_size* so interrupting with Ctrl+C preserves
-    all completed chunks. Maintains run-level circuit breakers for MusicBrainz and Gemini
-    so outages fail fast into safe ``fallback_retry`` tags instead of hammering failing APIs.
+    all completed chunks. Maintains run-level circuit breakers for AcoustID, MusicBrainz, and
+    Gemini so outages fail fast into safe ``fallback_retry`` tags instead of hammering failing
+    APIs. Raises AcoustIDSetupError immediately if ``acoustid_api_key`` is configured online
+    without ``fpcalc`` or ``pyacoustid``.
     Returns {track_id: status}, where status is one of 'skipped_locked', 'auto_tagged',
     'pending_review', 'fallback_only', 'fallback_retry', or 'error'.
     """
@@ -957,7 +1247,11 @@ def enrich_tracks_batch(
     track_by_id = {t["id"]: t for t in tracks}
     chunk_size = max(1, gemini_chunk_size)
 
+    if not offline:
+        validate_acoustid_setup(db.get_setting("acoustid_api_key", "") or "")
+
     mb_breaker = _CircuitBreaker("MusicBrainz", MB_CIRCUIT_BREAKER_THRESHOLD)
+    acoustid_breaker = _CircuitBreaker("AcoustID", ACOUSTID_CIRCUIT_BREAKER_THRESHOLD)
     gemini_breaker = _CircuitBreaker("Gemini", GEMINI_CIRCUIT_BREAKER_THRESHOLD)
 
     def _cb(ctx: _TrackContext, status: str) -> None:
@@ -978,8 +1272,11 @@ def enrich_tracks_batch(
                     fetch_yt_if_missing=fetch_yt_if_missing,
                     session=session,
                     mb_breaker=mb_breaker,
+                    acoustid_breaker=acoustid_breaker,
                     offline=offline,
                 )
+            except AcoustIDSetupError:
+                raise
             except Exception as exc:
                 logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
                 statuses[tid] = "error"

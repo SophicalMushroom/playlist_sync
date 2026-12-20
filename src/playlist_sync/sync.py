@@ -20,7 +20,15 @@ from playlist_sync.cleaning import (
 )
 from playlist_sync.config import TEMP_DIRNAME, ensure_stignore
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import finalize_enrichment_contexts, prepare_enrichment_context
+from playlist_sync.enrich import (
+    ACOUSTID_CIRCUIT_BREAKER_THRESHOLD,
+    MB_CIRCUIT_BREAKER_THRESHOLD,
+    AcoustIDSetupError,
+    _CircuitBreaker,
+    finalize_enrichment_contexts,
+    prepare_enrichment_context,
+    validate_acoustid_setup,
+)
 from playlist_sync.playlist import compute_ordered_track_ids, refresh_anchors, write_m3u8
 from playlist_sync.tagging import read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import cleanup_staging_artifacts, download_audio, fetch_playlist
@@ -242,8 +250,12 @@ def execute_sync_plan(
     enrichment_contexts: list[Any] = []
 
     ensure_stignore(db.library_path)
+    if enrich_new:
+        validate_acoustid_setup(db.get_setting("acoustid_api_key", "") or "")
     cookies_browser = db.get_setting("cookies_browser", "firefox")
     staging_dir = db.library_path / TEMP_DIRNAME
+    mb_breaker = _CircuitBreaker("MusicBrainz", MB_CIRCUIT_BREAKER_THRESHOLD)
+    acoustid_breaker = _CircuitBreaker("AcoustID", ACOUSTID_CIRCUIT_BREAKER_THRESHOLD)
 
     try:
         with db.transaction():
@@ -341,9 +353,16 @@ def execute_sync_plan(
                 track_row = db.get_track(track_id)
                 if track_row:
                     try:
-                        ctx = prepare_enrichment_context(db, track_row)
+                        ctx = prepare_enrichment_context(
+                            db,
+                            track_row,
+                            mb_breaker=mb_breaker,
+                            acoustid_breaker=acoustid_breaker,
+                        )
                         if ctx is not None:
                             enrichment_contexts.append(ctx)
+                    except AcoustIDSetupError:
+                        raise
                     except Exception as exc:
                         logger.warning("Enrichment failed for adopted file '%s': %s", path.name, exc)
 
@@ -405,9 +424,17 @@ def execute_sync_plan(
                     track_row = db.get_track(track_id)
                     if track_row:
                         try:
-                            ctx = prepare_enrichment_context(db, track_row, yt_meta=yt_meta)
+                            ctx = prepare_enrichment_context(
+                                db,
+                                track_row,
+                                yt_meta=yt_meta,
+                                mb_breaker=mb_breaker,
+                                acoustid_breaker=acoustid_breaker,
+                            )
                             if ctx is not None:
                                 enrichment_contexts.append(ctx)
+                        except AcoustIDSetupError:
+                            raise
                         except Exception as exc:
                             logger.warning("Enrichment failed for %s: %s", vid, exc)
 

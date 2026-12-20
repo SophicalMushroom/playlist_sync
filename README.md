@@ -314,24 +314,35 @@ Locked tracks are always skipped so curated metadata is preserved. For unlocked 
 Within each chunk, enrichment follows a tiered flow (if any provider fails or errors, a warning is logged and enrichment continues to the next tier):
 
 ```text
-YouTube metadata / existing MP3 tags (filename stem only as a last resort)
-  -> clean title & artist
-  -> MusicBrainz search (+ Cover Art Archive)
-       ├── High confidence        -> auto_tagged (apply catalog tags immediately)
-       ├── Uncertain              -> pending_review (safe fallback tags; queued for `review`)
-       └── No hit / error         -> optional AcoustID audio fingerprint
-                                       (requires `fpcalc`, `fingerprint` extra, & API key)
-                                       └── still unresolved / error -> optional Gemini fallback (queued for `review`)
-                                                                    -> otherwise apply safe fallback tags (never wipes existing fields):
-                                                                         ├── All enabled providers returned no match -> fallback_only
-                                                                         └── Any enabled provider errored / --offline -> fallback_retry
+Tier 1 — YouTube metadata / existing MP3 tags (filename stem only as a last resort)
+  -> clean title & artist (used as default / conservative fallback tags)
+Tier 2 — Optional AcoustID audio fingerprint (when acoustid_api_key is configured)
+  -> requires `fpcalc` + `fingerprint` extra (fails loudly with install instructions if missing)
+  -> follow-up MusicBrainz recording lookup (`/ws/2/recording/{mbid}`) for album, year, genres,
+     duration, and Cover Art Archive URLs (top 1 hit if >= 0.88, or top 3 unique MBIDs if >= 0.60)
+       ├── High confidence (>= confidence_auto) -> auto_tagged (skips Tiers 3 & 4; even if MB
+       │                                           recording lookup errors, auto-tags with AcoustID
+       │                                           title/artist + Tier 1 fallbacks)
+       └── Below auto threshold / miss / error  -> proceed to Tier 3
+Tier 3 — MusicBrainz text search (+ Cover Art Archive), merged & deduplicated with Tier 2 by MBID
+       ├── High confidence (>= confidence_auto) -> auto_tagged (skips Tier 4)
+       └── Below auto threshold / miss / error  -> proceed to Tier 4
+Tier 4 — Optional Gemini AI fallback (batched up to 50 tracks; always queued for review)
+Tier 5 — Finalize ID3 + SQLite:
+       ├── Gemini match                         -> pending_review (Gemini first + top 3 catalog)
+       ├── Best catalog >= confidence_review    -> pending_review (top 3 catalog; enriched AcoustID
+       │                                           candidates shown as `acoustid+musicbrainz`)
+       └── No match (safe fallback tags; never wipes existing fields):
+            ├── All enabled providers returned no match -> fallback_only
+            └── Any enabled provider errored / --offline -> fallback_retry
 ```
 
 - **Non-destructive fallback tags:** Whenever a track falls back to YouTube/existing metadata (or the filename stem when no metadata is available), `playlist-sync` writes safe tags immediately with `clear_blank_standard=False`, so existing `artist`, `album`, `genres`, or `release_year` tags are never erased by blank fallback values.
-- **`fallback_retry` vs `fallback_only`:** Tracks where MusicBrainz, AcoustID, or Gemini errored (e.g., HTTP `503`/`429`, network error, or open circuit breaker) are tagged with safe fallbacks *and* marked `fallback_retry` (with the reason saved in `enrichment_error`). The next `playlist-sync enrich` retries both `pending` and `fallback_retry` tracks automatically, and `playlist-sync status` displays retryable counts when present. Tracks where every enabled provider responded cleanly with no match are marked `fallback_only` and are only rechecked when you pass `--recheck-fallbacks`.
-- **Circuit breakers:** To avoid hammering an overloaded or rate-limited API, MusicBrainz opens a run-level circuit breaker after **3 consecutive** transient failures (`503`, `429`, `5xx`, network/JSON error), and Gemini opens its breaker after **1 failed batch** (once its retries are exhausted). Remaining tracks in the run skip the open provider and fall back to `fallback_retry`.
-- **Cover art priority** (same on every path): keep existing embedded art -> Cover Art Archive release cover -> cropped square YouTube thumbnail -> skip if none.
-- **MusicBrainz 503 / rate limits:** By default, each search makes one attempt; run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database).
+- **`fallback_retry` vs `fallback_only`:** Tracks where AcoustID, MusicBrainz, or Gemini errored (e.g., HTTP `503`/`429`, network error, or open circuit breaker) are tagged with safe fallbacks *and* marked `fallback_retry` (with the reason saved in `enrichment_error`). The next `playlist-sync enrich` retries both `pending` and `fallback_retry` tracks automatically, and `playlist-sync status` displays retryable counts when present. Tracks where every enabled provider responded cleanly with no match are marked `fallback_only` and are only rechecked when you pass `--recheck-fallbacks`.
+- **AcoustID prerequisites:** When `acoustid_api_key` is empty, Tier 2 is skipped silently. When `acoustid_api_key` is configured and you run online enrichment (`enrich`, `sync`, `add`), `playlist-sync` fails loudly upfront if `fpcalc` is not on `PATH` or the `fingerprint` extra (`pyacoustid`) is not installed. `--offline` and `--no-enrich` skip this check.
+- **Circuit breakers & rate limits:** AcoustID is rate-limited to `0.4s` between requests and opens its run-level breaker after **3 consecutive** API/network failures (`FingerprintGenerationError` skips only the unreadable file without tripping the breaker). MusicBrainz recording lookups (Tier 2) and text searches (Tier 3) share the `1.1s` limiter and a run-level breaker that opens after **3 consecutive** transient failures (`503`, `429`, `5xx`, network/JSON error). Gemini opens its breaker after **1 failed batch** (once its retries are exhausted). Remaining tracks in the run skip open providers and fall back to `fallback_retry`.
+- **Cover art & release-group fallbacks:** Every path (auto-tag, review acceptance, fallback) keeps existing embedded art untouched -> Cover Art Archive **release** cover (`/release/{id}/front-500`) -> Cover Art Archive **release-group** cover (`/release-group/{id}/front-500`) -> cropped square YouTube thumbnail -> skip if none. Release year prefers the picked release's `date`, falling back to `release-group.first-release-date`, then Tier 1 metadata.
+- **MusicBrainz 503 / rate limits:** By default, each search or recording lookup makes one attempt; run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database).
 
 Common `enrich` options:
 

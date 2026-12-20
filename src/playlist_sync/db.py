@@ -656,6 +656,14 @@ class LibraryDB:
                 candidate_dict["candidate_genres"] = json.loads(
                     candidate_dict["candidate_genres"]
                 )
+                raw_breakdown = candidate_dict.get("score_breakdown_json")
+                try:
+                    parsed_breakdown = json.loads(raw_breakdown) if raw_breakdown else {}
+                except (TypeError, ValueError):
+                    parsed_breakdown = {}
+                candidate_dict["score_breakdown"] = (
+                    parsed_breakdown if isinstance(parsed_breakdown, dict) else {}
+                )
                 track["candidates"].append(candidate_dict)
             results.append(track)
         return results

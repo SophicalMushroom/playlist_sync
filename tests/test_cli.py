@@ -389,3 +389,90 @@ def test_cli_enrich_offline_marks_fallback_retry_and_next_enrich_retries_it(
         assert t["enrichment_status"] == "fallback_only"
         assert t["enrichment_error"] is None
 
+
+def test_cli_review_displays_acoustid_plus_mb_and_passes_fallback_cover(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLAC", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Fingerprint Song.mp3")
+    rg_cover = "https://coverartarchive.org/release-group/rg-ac-1/front-500"
+
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id="yt_ac",
+                file_path="Fingerprint Song.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Fingerprint Song",
+                enrichment_status="pending_review",
+                enrichment_confidence=0.78,
+            )
+            db.replace_pending_candidates(
+                tid,
+                [
+                    {
+                        "provider": "acoustid",
+                        "mb_recording_id": "rec-ac-1",
+                        "mb_release_id": "rel-ac-1",
+                        "candidate_title": "Canonical Song",
+                        "candidate_artist": "Canonical Artist",
+                        "candidate_album": "Canonical Album",
+                        "candidate_genres": ["Electronic"],
+                        "candidate_year": 2019,
+                        "candidate_duration_sec": 210.0,
+                        "cover_art_url": "https://coverartarchive.org/release/rel-ac-1/front-500",
+                        "score": 0.78,
+                        "score_breakdown": {
+                            "acoustid_score": 0.78,
+                            "mb_enriched": True,
+                            "fallback_cover_art_url": rg_cover,
+                        },
+                    }
+                ],
+            )
+
+    with patch("playlist_sync.cli.resolve_cover_art", return_value=None) as cover_mock:
+        res = runner.invoke(app, ["review"], input="1\n")
+
+    assert res.exit_code == 0, res.output
+    assert "acoustid+musicbrainz" in res.output
+    assert "Canonical Album" in res.output
+    assert "Electronic" in res.output
+    assert "2019" in res.output
+    assert cover_mock.call_args.kwargs["fallback_catalog_cover_url"] == rg_cover
+
+
+def test_cli_enrich_fails_loudly_when_acoustid_key_set_without_fpcalc(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLNOFP", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Track.mp3")
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            db.set_setting("acoustid_api_key", "fake-acoustid-key")
+            db.insert_track(
+                youtube_id=None, file_path="Track.mp3", source="manual",
+                status="active", position=1,
+            )
+
+    with patch("playlist_sync.enrich.shutil.which", return_value=None):
+        res = runner.invoke(app, ["enrich", "--no-gemini"])
+
+    assert res.exit_code == 1
+    assert "fpcalc" in res.output
+
+    # Offline mode still succeeds without AcoustID prerequisites
+    with patch("playlist_sync.enrich.shutil.which", return_value=None):
+        res_off = runner.invoke(app, ["enrich", "--offline"])
+    assert res_off.exit_code == 0, res_off.output
+

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 from typing import Any, Callable
 from unittest.mock import MagicMock
@@ -10,7 +12,16 @@ import pytest
 import requests
 
 from playlist_sync.db import LibraryDB
-from playlist_sync.enrich import enrich_track, enrich_tracks_batch, score_candidate, search_musicbrainz
+from playlist_sync.enrich import (
+    AcoustIDSetupError,
+    enrich_track,
+    enrich_tracks_batch,
+    lookup_acoustid,
+    lookup_musicbrainz_recording,
+    resolve_cover_art,
+    score_candidate,
+    search_musicbrainz,
+)
 from playlist_sync.gemini import GeminiBatchOutcome, GeminiError, GeminiMatchResult
 from playlist_sync.tagging import crop_thumbnail_square, read_mp3_info, write_mp3_tags
 from playlist_sync.youtube import _normalize_yt_info
@@ -650,4 +661,480 @@ def test_fallback_write_preserves_existing_id3_tags(
     updated = db.get_track(tid)
     assert updated["artist"] == "Existing Artist"
     assert updated["album"] == "Existing Album"
+
+
+def _install_fake_acoustid(
+    monkeypatch: pytest.MonkeyPatch,
+    match_impl: Callable[..., Any],
+) -> MagicMock:
+    """Install a fake `acoustid` module and fake `fpcalc` on PATH for offline tests."""
+    class _NoBackendError(Exception):
+        pass
+
+    class _FingerprintGenerationError(Exception):
+        pass
+
+    class _WebServiceError(Exception):
+        pass
+
+    fake_mod = types.ModuleType("acoustid")
+    fake_mod.NoBackendError = _NoBackendError  # type: ignore[attr-defined]
+    fake_mod.FingerprintGenerationError = _FingerprintGenerationError  # type: ignore[attr-defined]
+    fake_mod.WebServiceError = _WebServiceError  # type: ignore[attr-defined]
+    match_mock = MagicMock(side_effect=match_impl)
+    fake_mod.match = match_mock  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "acoustid", fake_mod)
+    monkeypatch.setattr("playlist_sync.enrich.shutil.which", lambda name: "/usr/bin/fpcalc" if name == "fpcalc" else None)
+    monkeypatch.setattr("playlist_sync.enrich._acoustid_limiter.wait", lambda: None)
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    return match_mock
+
+
+def test_acoustid_runs_first_enriches_from_mb_and_skips_text_search(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_path = make_mp3(lib_dir / "mystery_track.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="yta1", file_path="mystery_track.mp3", source="youtube",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    match_mock = _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.96, "mbid-123", "Raw Title", "Raw Artist")],
+    )
+    art_bytes = make_jpeg_bytes(400, 400)
+    requested_urls: list[str] = []
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        requested_urls.append(url)
+        resp = MagicMock()
+        if "/ws/2/recording/mbid-123" in url:
+            resp.status_code = 200
+            resp.json.return_value = {
+                "id": "mbid-123",
+                "title": "Canonical Title",
+                "length": 215000,
+                "artist-credit": [{"artist": {"name": "Canonical Artist"}}],
+                "genres": [{"name": "Synthpop"}],
+                "releases": [
+                    {
+                        "id": "rel-123",
+                        "title": "Canonical Album",
+                        "status": "Official",
+                        "release-group": {
+                            "id": "rg-123",
+                            "primary-type": "Album",
+                            "first-release-date": "1985-04-01",
+                        },
+                    }
+                ],
+            }
+        elif "/release/rel-123/front-500" in url:
+            resp.status_code = 200
+            resp.content = art_bytes
+        else:
+            resp.status_code = 404
+            resp.content = b""
+        return resp
+
+    sess.get.side_effect = _get
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "auto_tagged"
+    assert match_mock.call_count == 1
+    assert match_mock.call_args.kwargs.get("meta") == "recordings"
+    assert any("/ws/2/recording/mbid-123?inc=artists+releases+release-groups+genres+tags&fmt=json" in u for u in requested_urls)
+    assert not any("/ws/2/recording/?query=" in u for u in requested_urls)
+
+    updated = db.get_track(tid)
+    assert updated["title"] == "Canonical Title"
+    assert updated["artist"] == "Canonical Artist"
+    assert updated["album"] == "Canonical Album"
+    assert updated["release_year"] == 1985  # fell back to release-group.first-release-date
+    assert updated["genres"] == ["Synthpop"]
+    assert updated["enrichment_confidence"] == 0.96
+    assert updated["enrichment_error"] is None
+    assert read_mp3_info(mp3_path)["has_art"] is True
+
+
+def test_acoustid_medium_confidence_enriches_and_merges_with_mb_search(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "Artist - Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="yta2", file_path="Artist - Song.mp3", source="youtube",
+            status="active", position=1, duration_sec=200.0,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [
+            (0.75, "mbid-dup", "Song", "Artist"),
+            (0.70, "mbid-2", "Song Alt", "Artist"),
+        ],
+    )
+    requested_urls: list[str] = []
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        requested_urls.append(url)
+        resp = MagicMock()
+        if "/ws/2/recording/mbid-dup" in url:
+            resp.status_code = 200
+            resp.json.return_value = {
+                "id": "mbid-dup",
+                "title": "Song",
+                "length": 200000,
+                "artist-credit": [{"artist": {"name": "Artist"}}],
+                "genres": [{"name": "Indie Rock"}],
+                "releases": [
+                    {
+                        "id": "rel-dup",
+                        "title": "Dup Album",
+                        "status": "Official",
+                        "date": "2010-01-01",
+                        "release-group": {"id": "rg-dup", "primary-type": "Album"},
+                    }
+                ],
+            }
+        elif "/ws/2/recording/mbid-2" in url:
+            resp.status_code = 200
+            resp.json.return_value = {
+                "id": "mbid-2",
+                "title": "Song Alt",
+                "length": 205000,
+                "artist-credit": [{"artist": {"name": "Artist"}}],
+                "releases": [],
+            }
+        elif "/ws/2/recording/?query=" in url:
+            resp.status_code = 200
+            resp.json.return_value = {
+                "recordings": [
+                    {
+                        "id": "mbid-dup",
+                        "title": "Song (Live)",  # version mismatch keeps score below auto
+                        "length": 200000,
+                        "artist-credit": [{"artist": {"name": "Artist"}}],
+                        "releases": [],
+                    }
+                ]
+            }
+        else:
+            resp.status_code = 404
+            resp.content = b""
+        return resp
+
+    sess.get.side_effect = _get
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "pending_review"
+    assert any("/ws/2/recording/?query=" in u for u in requested_urls)
+    reviews = db.get_pending_reviews()
+    cands = reviews[0]["candidates"]
+    mbids = [c["mb_recording_id"] for c in cands]
+    assert mbids.count("mbid-dup") == 1  # deduplicated
+    top = cands[0]
+    assert top["provider"] == "acoustid"
+    assert top["candidate_album"] == "Dup Album"
+    assert top["candidate_year"] == 2010
+    assert top["candidate_genres"] == ["Indie Rock"]
+    assert top["score_breakdown"]["mb_enriched"] is True
+    assert top["score_breakdown"]["fallback_cover_art_url"].endswith("/release-group/rg-dup/front-500")
+
+
+def test_acoustid_mb_lookup_404_retains_acoustid_candidate(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "track404.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="track404.mp3", source="manual",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.92, "missing-mbid", "AcoustID Title", "AcoustID Artist")],
+    )
+    sess = MagicMock()
+    sess.get.return_value = MagicMock(status_code=404, content=b"")
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "auto_tagged"
+    updated = db.get_track(tid)
+    assert updated["title"] == "AcoustID Title"
+    assert updated["artist"] == "AcoustID Artist"
+
+
+def test_acoustid_mb_lookup_503_still_auto_tags_with_acoustid_fallback(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_path = make_mp3(lib_dir / "track503.mp3", frames=120)
+    write_mp3_tags(mp3_path, album="Local Album", release_year=2001)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="track503.mp3", source="manual",
+            status="active", position=1, album="Local Album", release_year=2001,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [(0.95, "mbid-503", "FP Title", "FP Artist")],
+    )
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", lambda _s: None)
+    sess = MagicMock()
+    sess.get.return_value = MagicMock(status_code=503, content=b"")
+
+    status = enrich_track(db, db.get_track(tid), session=sess)
+
+    assert status == "auto_tagged"
+    updated = db.get_track(tid)
+    assert updated["title"] == "FP Title"
+    assert updated["artist"] == "FP Artist"
+    assert updated["album"] == "Local Album"
+    assert updated["release_year"] == 2001
+    assert updated["enrichment_error"] is None
+    tags = read_mp3_info(mp3_path)
+    assert tags["album"] == "Local Album"
+    assert tags["release_year"] == 2001
+
+
+def test_acoustid_error_trips_breaker_and_falls_through_to_mb_search(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    track_ids = []
+    for i in range(5):
+        make_mp3(lib_dir / f"AcFail{i}.mp3", frames=120)
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=None, file_path=f"AcFail{i}.mp3", source="manual",
+                status="active", position=i + 1,
+            )
+            track_ids.append(tid)
+    with db.transaction():
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise sys.modules["acoustid"].WebServiceError("API down")
+
+    match_mock = _install_fake_acoustid(monkeypatch, _boom)
+    sess = _no_mb_session()
+
+    tracks = [db.get_track(tid) for tid in track_ids]
+    statuses = enrich_tracks_batch(db, tracks, session=sess, use_gemini=False)
+
+    assert match_mock.call_count == 3  # breaker tripped after 3 failures
+    assert all(statuses[tid] == "fallback_retry" for tid in track_ids)
+    assert "circuit breaker" in (db.get_track(track_ids[-1])["enrichment_error"] or "").lower()
+    # Tier 3 MusicBrainz search still ran for all 5 tracks
+    assert sess.get.call_count == 5
+
+
+def test_acoustid_setup_error_fails_loudly_when_key_set(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "NoFpcalc.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="NoFpcalc.mp3", source="manual",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    monkeypatch.setattr("playlist_sync.enrich.shutil.which", lambda _name: None)
+
+    with pytest.raises(AcoustIDSetupError, match="fpcalc"):
+        enrich_tracks_batch(db, [db.get_track(tid)], session=_no_mb_session(), use_gemini=False)
+
+    # Offline mode skips the AcoustID setup check completely
+    assert enrich_track(db, db.get_track(tid), offline=True) == "fallback_retry"
+
+
+def test_acoustid_fingerprint_error_skips_track_without_tripping_breaker(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    track_ids = []
+    for i in range(4):
+        make_mp3(lib_dir / f"BadFp{i}.mp3", frames=120)
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=None, file_path=f"BadFp{i}.mp3", source="manual",
+                status="active", position=i + 1,
+            )
+            track_ids.append(tid)
+    with db.transaction():
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    def _corrupt(*_a: Any, **_kw: Any) -> Any:
+        raise sys.modules["acoustid"].FingerprintGenerationError("bad audio")
+
+    match_mock = _install_fake_acoustid(monkeypatch, _corrupt)
+    tracks = [db.get_track(tid) for tid in track_ids]
+    statuses = enrich_tracks_batch(db, tracks, session=_no_mb_session(), use_gemini=False)
+
+    assert match_mock.call_count == 4  # never tripped breaker
+    assert all(statuses[tid] == "fallback_only" for tid in track_ids)
+
+
+def test_lookup_musicbrainz_recording_retries_503_and_handles_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    sleep = MagicMock()
+    monkeypatch.setattr("playlist_sync.enrich.time.sleep", sleep)
+
+    sess = MagicMock()
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"id": "rec-1", "title": "Song"}
+    sess.get.side_effect = [MagicMock(status_code=503), ok]
+
+    rec = lookup_musicbrainz_recording("rec-1", max_attempts=2, session=sess)
+    assert rec == {"id": "rec-1", "title": "Song"}
+    assert sess.get.call_count == 2
+    assert sleep.call_count == 1
+
+    sess_404 = MagicMock()
+    sess_404.get.return_value = MagicMock(status_code=404)
+    assert lookup_musicbrainz_recording("missing", session=sess_404) is None
+
+
+def test_acoustid_dedupes_duplicate_mbids_and_fills_empty_title(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mp3_path = make_mp3(lib_dir / "dedupe.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None, file_path="dedupe.mp3", source="manual",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+
+    _install_fake_acoustid(
+        monkeypatch,
+        lambda *_a, **_kw: [
+            (0.89, "same-mbid", None, None),
+            (0.94, "same-mbid", "", ""),
+            (0.91, "ghost-mbid", "", ""),  # MB returns no title -> dropped
+        ],
+    )
+    cands = lookup_acoustid(mp3_path, "test-acoustid-key")
+    assert [c["mb_recording_id"] for c in cands] == ["same-mbid", "ghost-mbid"]
+    assert cands[0]["score"] == 0.94
+
+    mb_calls: list[str] = []
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        mb_calls.append(url)
+        resp = MagicMock()
+        if "/recording/same-mbid" in url:
+            resp.status_code = 200
+            resp.json.return_value = {
+                "id": "same-mbid",
+                "title": "MB Filled Title",
+                "artist-credit": [{"artist": {"name": "MB Artist"}}],
+                "releases": [],
+            }
+        else:
+            resp.status_code = 404
+            resp.content = b""
+        return resp
+
+    sess.get.side_effect = _get
+    status = enrich_track(db, db.get_track(tid), session=sess)
+    assert status == "auto_tagged"
+    assert len(mb_calls) == 1  # only top 1 enriched when >= auto_threshold
+    assert db.get_track(tid)["title"] == "MB Filled Title"
+    assert db.get_track(tid)["artist"] == "MB Artist"
+
+
+def test_resolve_cover_art_release_then_release_group_then_yt_thumb() -> None:
+    rel_url = "https://coverartarchive.org/release/rel-1/front-500"
+    rg_url = "https://coverartarchive.org/release-group/rg-1/front-500"
+    yt_url = "https://img.youtube.com/vi/abc/maxresdefault.jpg"
+    rg_bytes = make_jpeg_bytes(300, 300, color=(10, 200, 30))
+    yt_bytes = make_jpeg_bytes(640, 360, color=(200, 10, 10))
+
+    # Release 404 -> falls back to release-group cover before YT thumb
+    calls: list[str] = []
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        calls.append(url)
+        if url == rg_url:
+            return MagicMock(status_code=200, content=rg_bytes)
+        if url == yt_url:
+            return MagicMock(status_code=200, content=yt_bytes)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+
+    result = resolve_cover_art(
+        {"has_art": False}, rel_url, yt_url, fallback_catalog_cover_url=rg_url, session=sess
+    )
+    assert result is not None
+    assert calls == [rel_url, rg_url]  # never touched YT thumb
+
+    # Existing embedded art is never overwritten
+    calls.clear()
+    assert (
+        resolve_cover_art(
+            {"has_art": True}, rel_url, yt_url, fallback_catalog_cover_url=rg_url, session=sess
+        )
+        is None
+    )
+    assert calls == []
+
+
+def test_acoustid_miss_mb_miss_gemini_match_goes_to_review_first(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make_mp3(lib_dir / "unknown.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytall", file_path="unknown.mp3", source="youtube",
+            status="active", position=1,
+        )
+        db.set_setting("acoustid_api_key", "test-acoustid-key")
+        db.set_setting("gemini_api_key", "fake-gemini-key")
+
+    _install_fake_acoustid(monkeypatch, lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        "playlist_sync.enrich.query_gemini_batch",
+        lambda items, **_kw: {
+            items[0].item_id: GeminiMatchResult(
+                item_id=items[0].item_id,
+                match_status="match",
+                title="Gemini Song",
+                artists=["Gemini Artist"],
+                confidence=0.5,
+            )
+        },
+    )
+
+    status = enrich_track(db, db.get_track(tid), session=_no_mb_session())
+    assert status == "pending_review"
+    cands = db.get_pending_reviews()[0]["candidates"]
+    assert cands[0]["provider"] == "gemini"
+    assert cands[0]["candidate_title"] == "Gemini Song"
 
