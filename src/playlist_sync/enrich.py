@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import math
 import shutil
 import time
 import urllib.parse
@@ -797,6 +798,59 @@ def resolve_cover_art(
     return img
 
 
+def format_candidate_source(
+    provider: str, breakdown: Optional[dict[str, Any]] = None
+) -> str:
+    """Return a concise provider label (e.g. 'acoustid+musicbrainz', 'acoustid+gemini')."""
+    bd = breakdown or {}
+    if provider == "acoustid":
+        if bd.get("gemini_enriched"):
+            return "acoustid+gemini"
+        if bd.get("mb_enriched") or "musicbrainz" in (bd.get("merged_providers") or []):
+            return "acoustid+musicbrainz"
+    elif provider == "musicbrainz" and "acoustid" in (bd.get("merged_providers") or []):
+        return "acoustid+musicbrainz"
+    return provider
+
+
+def _summarize_error_reasons(errors: list[str]) -> list[str]:
+    """Convert verbose provider error strings into compact, scannable tokens."""
+    tokens: list[str] = []
+    for err in errors:
+        low = err.lower()
+        if low.startswith("offline mode"):
+            tok = "offline"
+        elif "acoustid skipped" in low and "circuit breaker" in low:
+            tok = "acoustid:breaker"
+        elif low.startswith("acoustid:"):
+            tok = "acoustid:error"
+        elif "musicbrainz skipped" in low and "circuit breaker" in low:
+            tok = "mb:breaker"
+        elif low.startswith("musicbrainz:"):
+            if "503" in low:
+                tok = "mb:503"
+            elif "429" in low:
+                tok = "mb:429"
+            else:
+                tok = "mb:error"
+        elif "gemini skipped" in low and "circuit breaker" in low:
+            tok = "gemini:breaker"
+        elif "gemini returned no usable result" in low:
+            tok = "gemini:empty"
+        elif low.startswith("gemini:"):
+            if "429" in low:
+                tok = "gemini:429"
+            elif "503" in low:
+                tok = "gemini:503"
+            else:
+                tok = "gemini:error"
+        else:
+            tok = err[:40]
+        if tok not in tokens:
+            tokens.append(tok)
+    return tokens
+
+
 @dataclass
 class _TrackContext:
     """Everything computed for one track after tiers 1-3, before Gemini/finalization."""
@@ -828,6 +882,66 @@ class _TrackContext:
     fallback_artist_source: Optional[str] = None
     raw_album_source: Optional[str] = None
     raw_year_source: Optional[str] = None
+    progress_track: Optional[dict[str, Any]] = None
+
+
+def _raw_track_label(ctx: _TrackContext) -> str:
+    return ctx.yt_title or ctx.track.get("title") or ctx.mp3_path.stem or f"#{ctx.track['id']}"
+
+
+def _build_progress_track(
+    ctx: _TrackContext,
+    *,
+    status: str,
+    title: str,
+    artist: Optional[str],
+    album: Optional[str],
+    genres: list[str],
+    release_year: Optional[int],
+    source: str,
+    confidence: Optional[float],
+    error: Optional[str],
+    provenance: dict[str, Any],
+    source_label: str,
+    cover_source: Optional[str],
+    proposed: Optional[dict[str, Any]] = None,
+    reasons: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Build an updated track snapshot with rich enrichment telemetry for progress callbacks."""
+    payload = dict(ctx.track)
+    payload.update(
+        {
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "genres": genres,
+            "release_year": release_year,
+            "enrichment_status": status,
+            "enrichment_confidence": confidence,
+            "enrichment_error": error,
+            "enrichment_source": source,
+            "enrichment_provenance": provenance,
+        }
+    )
+    prop_bd = (proposed or {}).get("score_breakdown") or {}
+    prop_provider = (proposed or {}).get("provider")
+    payload["_enrichment"] = {
+        "raw_label": _raw_track_label(ctx),
+        "source_label": source_label,
+        "score": confidence,
+        "cover_source": cover_source,
+        "has_album": bool(album),
+        "has_year": bool(release_year),
+        "has_genres": bool(genres),
+        "proposed_title": (proposed or {}).get("candidate_title"),
+        "proposed_artist": (proposed or {}).get("candidate_artist"),
+        "proposed_source": (
+            format_candidate_source(prop_provider, prop_bd) if prop_provider else None
+        ),
+        "proposed_score": (proposed or {}).get("score"),
+        "reasons": list(reasons or []),
+    }
+    return payload
 
 
 def prepare_enrichment_context(
@@ -920,6 +1034,16 @@ def prepare_enrichment_context(
     else:
         fallback_artist_source = fallback_title_source
     alt = alternate_interpretation(raw_title, raw_artist)
+    logger.debug(
+        "Track #%s (%s) Tier 1 cleaned: title=%r artists=%r album=%r year=%s dur=%s",
+        track["id"],
+        mp3_path.name,
+        fallback_title,
+        parsed.artists,
+        raw_album,
+        raw_year,
+        f"{duration_sec:.1f}s" if duration_sec is not None else "?",
+    )
 
     auto_threshold = db.get_float_setting("confidence_auto", 0.88)
     review_threshold = db.get_float_setting("confidence_review", 0.60)
@@ -1012,6 +1136,22 @@ def prepare_enrichment_context(
 
     best = candidates[0] if candidates else None
     best_score = best["score"] if best else 0.0
+    if best is not None:
+        logger.debug(
+            "Track #%s top catalog candidate: source=%s score=%.4f title=%r artist=%r breakdown=%s",
+            track["id"],
+            format_candidate_source(best["provider"], best.get("score_breakdown")),
+            best_score,
+            best.get("candidate_title"),
+            best.get("candidate_artist"),
+            best.get("score_breakdown"),
+        )
+    elif not offline:
+        logger.debug(
+            "Track #%s had no catalog candidates (errors=%s)",
+            track["id"],
+            provider_errors or "none",
+        )
 
     return _TrackContext(
         track=track,
@@ -1131,6 +1271,35 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
             enrichment_source=provider,
             enrichment_provenance=provenance,
         )
+    source_label = format_candidate_source(provider, breakdown)
+    logger.info(
+        "Track #%s auto_tagged via %s (score=%.4f): %s — %s [album=%r, year=%s, genres=%d, cover=%s]",
+        ctx.track["id"],
+        source_label,
+        ctx.best_score,
+        final_artist or "(none)",
+        final_title,
+        final_album or None,
+        final_year,
+        len(final_genres),
+        cover_source or "none",
+    )
+    logger.debug("Track #%s provenance: %s", ctx.track["id"], provenance)
+    ctx.progress_track = _build_progress_track(
+        ctx,
+        status="auto_tagged",
+        title=final_title,
+        artist=final_artist or None,
+        album=final_album or None,
+        genres=final_genres,
+        release_year=final_year,
+        source=provider,
+        confidence=ctx.best_score,
+        error=None,
+        provenance=provenance,
+        source_label=source_label,
+        cover_source=cover_source,
+    )
     return "auto_tagged"
 
 
@@ -1211,6 +1380,43 @@ def _finalize_review(
             enrichment_source=match_source,
             enrichment_provenance=provenance,
         )
+    top = candidates_for_review[0] if candidates_for_review else None
+    top_source = (
+        format_candidate_source(top["provider"], top.get("score_breakdown"))
+        if top
+        else match_source
+    )
+    cover_source = (provenance.get("fields") or {}).get("cover")
+    logger.info(
+        "Track #%s pending_review (%d candidate(s), top=%s score=%.2f -> %s — %s); "
+        "fallback written: %s — %s [cover=%s]",
+        ctx.track["id"],
+        len(candidates_for_review),
+        top_source,
+        confidence or 0.0,
+        (top or {}).get("candidate_artist") or "(none)",
+        (top or {}).get("candidate_title") or "?",
+        saved_artist or "(none)",
+        ctx.fallback_title,
+        cover_source or "none",
+    )
+    logger.debug("Track #%s provenance: %s", ctx.track["id"], provenance)
+    ctx.progress_track = _build_progress_track(
+        ctx,
+        status="pending_review",
+        title=ctx.fallback_title,
+        artist=saved_artist,
+        album=ctx.raw_album or None,
+        genres=fallback_genres,
+        release_year=ctx.raw_year,
+        source=match_source,
+        confidence=confidence,
+        error=None,
+        provenance=provenance,
+        source_label=top_source,
+        cover_source=cover_source,
+        proposed=top,
+    )
     return "pending_review"
 
 
@@ -1219,6 +1425,7 @@ def _finalize_fallback_only(
     ctx: _TrackContext,
     *,
     retryable_error: Optional[str] = None,
+    reasons: Optional[list[str]] = None,
     session: Optional[requests.Session] = None,
 ) -> str:
     fallback_genres, match_source, provenance = _apply_fallback_tags(ctx, session=session)
@@ -1243,6 +1450,39 @@ def _finalize_fallback_only(
             enrichment_source=match_source,
             enrichment_provenance=provenance,
         )
+    reason_list = list(reasons or [])
+    if not reason_list:
+        reason_list = (
+            _summarize_error_reasons([retryable_error]) if retryable_error else ["no_match"]
+        )
+    cover_source = (provenance.get("fields") or {}).get("cover")
+    logger.info(
+        "Track #%s %s (source=%s, reasons=%s): %s — %s [cover=%s]",
+        ctx.track["id"],
+        status,
+        match_source,
+        ",".join(reason_list),
+        saved_artist or "(none)",
+        ctx.fallback_title,
+        cover_source or "none",
+    )
+    logger.debug("Track #%s provenance: %s", ctx.track["id"], provenance)
+    ctx.progress_track = _build_progress_track(
+        ctx,
+        status=status,
+        title=ctx.fallback_title,
+        artist=saved_artist,
+        album=ctx.raw_album or None,
+        genres=fallback_genres,
+        release_year=ctx.raw_year,
+        source=match_source,
+        confidence=ctx.best_score if ctx.best else None,
+        error=retryable_error,
+        provenance=provenance,
+        source_label=match_source,
+        cover_source=cover_source,
+        reasons=reason_list,
+    )
     return status
 
 
@@ -1379,8 +1619,9 @@ def _finalize_resolution(
     if gemini_error:
         errors.append(gemini_error)
     retryable_error = "; ".join(errors)[:500] if errors else None
+    reasons = _summarize_error_reasons(errors) if errors else ["no_match"]
     return _finalize_fallback_only(
-        db, ctx, retryable_error=retryable_error, session=session
+        db, ctx, retryable_error=retryable_error, reasons=reasons, session=session
     )
 
 
@@ -1513,6 +1754,7 @@ def finalize_enrichment_contexts(
     session: Optional[requests.Session] = None,
     offline: bool = False,
     progress_cb: Optional[Callable[[_TrackContext, str], None]] = None,
+    phase_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
 ) -> dict[int, str]:
     """Finalize already-prepared contexts, batching any Gemini calls for unresolved tracks.
 
@@ -1553,6 +1795,23 @@ def finalize_enrichment_contexts(
             batch_error_summary = f"Gemini skipped (circuit breaker open: {reason})"
             failed_item_ids.update(ctx.item_id for ctx in gemini_queue)
         else:
+            logger.info(
+                "Querying Gemini (%s) for %d track(s) (%d backfill, %d unresolved)",
+                model,
+                len(gemini_queue),
+                len(needs_gemini_auto),
+                len(unresolved),
+            )
+            if phase_cb:
+                phase_cb(
+                    "gemini_start",
+                    {
+                        "count": len(gemini_queue),
+                        "backfill_count": len(needs_gemini_auto),
+                        "unresolved_count": len(unresolved),
+                        "model": model,
+                    },
+                )
             max_consec = gemini_breaker.threshold if gemini_breaker is not None else None
             outcome = resolve_batches(
                 [_build_gemini_input(ctx) for ctx in gemini_queue],
@@ -1570,6 +1829,26 @@ def finalize_enrichment_contexts(
                 batch_error_summary = f"Gemini: {outcome.errors[-1]}"
             if outcome.circuit_open and gemini_breaker is not None:
                 gemini_breaker.trip(outcome.errors[-1] if outcome.errors else "Gemini batch failed")
+            matches = sum(1 for r in gemini_results.values() if r.match_status == "match")
+            not_found = len(gemini_results) - matches
+            logger.info(
+                "Gemini batch finished: %d match(es), %d not_found, %d failed%s",
+                matches,
+                not_found,
+                len(failed_item_ids),
+                " (circuit breaker open)" if outcome.circuit_open else "",
+            )
+            if phase_cb:
+                phase_cb(
+                    "gemini_done",
+                    {
+                        "count": len(gemini_queue),
+                        "matches": matches,
+                        "not_found": not_found,
+                        "failed": len(failed_item_ids),
+                        "circuit_open": outcome.circuit_open,
+                    },
+                )
 
     for ctx in needs_gemini_auto:
         tid = ctx.track["id"]
@@ -1629,6 +1908,7 @@ def enrich_tracks_batch(
     gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
     offline: bool = False,
     progress_cb: Optional[Callable[[dict[str, Any], str], None]] = None,
+    phase_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
 ) -> dict[int, str]:
     """Run tiered enrichment in chunks, persisting each chunk immediately.
 
@@ -1644,64 +1924,200 @@ def enrich_tracks_batch(
     statuses: dict[int, str] = {}
     track_by_id = {t["id"]: t for t in tracks}
     chunk_size = max(1, gemini_chunk_size)
+    total_chunks = math.ceil(len(tracks) / chunk_size) if tracks else 0
 
+    acoustid_key = (db.get_setting("acoustid_api_key", "") or "").strip()
     if not offline:
-        validate_acoustid_setup(db.get_setting("acoustid_api_key", "") or "")
+        validate_acoustid_setup(acoustid_key)
+
+    gemini_enabled, _, gemini_model = _gemini_settings(db, use_gemini and not offline)
+    acoustid_enabled = bool(acoustid_key) and not offline
 
     mb_breaker = _CircuitBreaker("MusicBrainz", MB_CIRCUIT_BREAKER_THRESHOLD)
     acoustid_breaker = _CircuitBreaker("AcoustID", ACOUSTID_CIRCUIT_BREAKER_THRESHOLD)
     gemini_breaker = _CircuitBreaker("Gemini", GEMINI_CIRCUIT_BREAKER_THRESHOLD)
 
+    counts: dict[str, int] = {
+        "auto_tagged": 0,
+        "pending_review": 0,
+        "fallback_only": 0,
+        "fallback_retry": 0,
+        "error": 0,
+        "skipped_locked": 0,
+    }
+    source_counts: dict[str, int] = {}
+    cover_counts: dict[str, int] = {}
+
+    def _record_outcome(payload: dict[str, Any], status: str) -> None:
+        counts[status] = counts.get(status, 0) + 1
+        meta = payload.get("_enrichment") or {}
+        src_label = meta.get("source_label")
+        if src_label and status not in ("error", "skipped_locked"):
+            source_counts[src_label] = source_counts.get(src_label, 0) + 1
+        if status not in ("error", "skipped_locked"):
+            cov = meta.get("cover_source") or "none"
+            cover_counts[cov] = cover_counts.get(cov, 0) + 1
+
     def _cb(ctx: _TrackContext, status: str) -> None:
+        payload = ctx.progress_track or track_by_id[ctx.track["id"]]
+        _record_outcome(payload, status)
         if progress_cb:
-            progress_cb(track_by_id[ctx.track["id"]], status)
+            progress_cb(payload, status)
 
-    for start in range(0, len(tracks), chunk_size):
-        chunk = tracks[start : start + chunk_size]
-        contexts: list[_TrackContext] = []
+    logger.info(
+        "Starting enrichment batch: %d track(s) in %d chunk(s) "
+        "(chunk_size=%d, offline=%s, acoustid=%s, gemini=%s)",
+        len(tracks),
+        total_chunks,
+        chunk_size,
+        offline,
+        acoustid_enabled,
+        gemini_model if gemini_enabled else False,
+    )
+    if phase_cb:
+        phase_cb(
+            "run_start",
+            {
+                "total": len(tracks),
+                "chunks": total_chunks,
+                "chunk_size": chunk_size,
+                "offline": offline,
+                "acoustid_enabled": acoustid_enabled,
+                "musicbrainz_enabled": not offline,
+                "gemini_enabled": gemini_enabled,
+                "gemini_model": gemini_model if gemini_enabled else None,
+            },
+        )
 
-        for track in chunk:
-            tid = track["id"]
-            try:
-                ctx = prepare_enrichment_context(
-                    db,
-                    track,
-                    yt_meta=yt_meta_map.get(tid),
-                    fetch_yt_if_missing=fetch_yt_if_missing,
-                    session=session,
-                    mb_breaker=mb_breaker,
-                    acoustid_breaker=acoustid_breaker,
-                    offline=offline,
-                )
-            except AcoustIDSetupError:
-                raise
-            except Exception as exc:
-                logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
-                statuses[tid] = "error"
-                if progress_cb:
-                    progress_cb(track, "error")
-                continue
+    run_started = time.monotonic()
+    setup_error = False
 
-            if ctx is None:
-                statuses[tid] = "skipped_locked"
-                if progress_cb:
-                    progress_cb(track, "skipped_locked")
-                continue
-            contexts.append(ctx)
-
-        if contexts:
-            statuses.update(
-                finalize_enrichment_contexts(
-                    db,
-                    contexts,
-                    use_gemini=use_gemini,
-                    gemini_session=gemini_session,
-                    gemini_chunk_size=gemini_chunk_size,
-                    gemini_breaker=gemini_breaker,
-                    session=session,
-                    offline=offline,
-                    progress_cb=_cb if progress_cb else None,
-                )
+    try:
+        for chunk_idx, start in enumerate(range(0, len(tracks), chunk_size), start=1):
+            chunk = tracks[start : start + chunk_size]
+            chunk_started = time.monotonic()
+            logger.info(
+                "Chunk %d/%d: preparing tracks %d-%d",
+                chunk_idx,
+                total_chunks,
+                start + 1,
+                start + len(chunk),
             )
+            if phase_cb:
+                phase_cb(
+                    "chunk_start",
+                    {
+                        "chunk": chunk_idx,
+                        "total_chunks": total_chunks,
+                        "start": start + 1,
+                        "end": start + len(chunk),
+                        "count": len(chunk),
+                    },
+                )
+            contexts: list[_TrackContext] = []
+
+            for track in chunk:
+                tid = track["id"]
+                try:
+                    ctx = prepare_enrichment_context(
+                        db,
+                        track,
+                        yt_meta=yt_meta_map.get(tid),
+                        fetch_yt_if_missing=fetch_yt_if_missing,
+                        session=session,
+                        mb_breaker=mb_breaker,
+                        acoustid_breaker=acoustid_breaker,
+                        offline=offline,
+                    )
+                except AcoustIDSetupError:
+                    setup_error = True
+                    raise
+                except Exception as exc:
+                    logger.warning("Enrichment preparation failed for track #%s: %s", tid, exc)
+                    statuses[tid] = "error"
+                    err_payload = dict(track)
+                    err_payload["_enrichment"] = {
+                        "raw_label": track.get("title") or track.get("file_path") or f"#{tid}",
+                        "reasons": [str(exc)],
+                    }
+                    _record_outcome(err_payload, "error")
+                    if progress_cb:
+                        progress_cb(err_payload, "error")
+                    continue
+
+                if ctx is None:
+                    statuses[tid] = "skipped_locked"
+                    locked_payload = dict(track)
+                    locked_payload["_enrichment"] = {
+                        "raw_label": track.get("title") or track.get("file_path") or f"#{tid}",
+                        "reasons": ["locked"],
+                    }
+                    _record_outcome(locked_payload, "skipped_locked")
+                    if progress_cb:
+                        progress_cb(locked_payload, "skipped_locked")
+                    continue
+                contexts.append(ctx)
+
+            if contexts:
+                statuses.update(
+                    finalize_enrichment_contexts(
+                        db,
+                        contexts,
+                        use_gemini=use_gemini,
+                        gemini_session=gemini_session,
+                        gemini_chunk_size=gemini_chunk_size,
+                        gemini_breaker=gemini_breaker,
+                        session=session,
+                        offline=offline,
+                        progress_cb=_cb,
+                        phase_cb=phase_cb,
+                    )
+                )
+
+            chunk_elapsed = time.monotonic() - chunk_started
+            logger.info(
+                "Chunk %d/%d finished in %.1fs",
+                chunk_idx,
+                total_chunks,
+                chunk_elapsed,
+            )
+            if phase_cb:
+                phase_cb(
+                    "chunk_done",
+                    {
+                        "chunk": chunk_idx,
+                        "total_chunks": total_chunks,
+                        "elapsed_sec": chunk_elapsed,
+                    },
+                )
+    finally:
+        if not setup_error:
+            total_elapsed = time.monotonic() - run_started
+            breakers_tripped = {
+                b.name: b.last_error or "circuit breaker open"
+                for b in (acoustid_breaker, mb_breaker, gemini_breaker)
+                if b.is_open
+            }
+            logger.info(
+                "Enrichment batch finished in %.1fs: counts=%s sources=%s covers=%s breakers=%s",
+                total_elapsed,
+                counts,
+                source_counts,
+                cover_counts,
+                list(breakers_tripped.keys()) or "none",
+            )
+            if phase_cb:
+                phase_cb(
+                    "run_done",
+                    {
+                        "total": len(tracks),
+                        "processed": sum(counts.values()),
+                        "counts": counts,
+                        "source_counts": source_counts,
+                        "cover_counts": cover_counts,
+                        "breakers_tripped": breakers_tripped,
+                        "elapsed_sec": total_elapsed,
+                    },
+                )
 
     return statuses

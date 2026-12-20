@@ -571,3 +571,115 @@ def test_cli_enrich_fails_loudly_when_acoustid_key_set_without_fpcalc(
         res_off = runner.invoke(app, ["enrich", "--offline"])
     assert res_off.exit_code == 0, res_off.output
 
+
+def test_cli_enrich_logs_informative_progress_summary_and_log_file(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLLOG", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Noisy [red] Title.mp3")
+    make_mp3(lib / "Review Candidate.mp3")
+    make_mp3(lib / "Failing Track.mp3")
+
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            db.insert_track(
+                youtube_id="yt1",
+                file_path="Noisy [red] Title.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                raw_yt_title="Noisy [red] Title",
+            )
+            db.insert_track(
+                youtube_id="yt2",
+                file_path="Review Candidate.mp3",
+                source="youtube",
+                status="active",
+                position=2,
+                raw_yt_title="Review Candidate",
+            )
+            db.insert_track(
+                youtube_id="yt3",
+                file_path="Failing Track.mp3",
+                source="youtube",
+                status="active",
+                position=3,
+                raw_yt_title="Failing Track",
+            )
+
+    def _fake_mb(title: str, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+        if "Noisy" in title:
+            return [
+                {
+                    "provider": "musicbrainz",
+                    "mb_recording_id": "mb-1",
+                    "mb_release_id": "rel-1",
+                    "candidate_title": "Clean [Official] Song",
+                    "candidate_artist": "Canonical Artist",
+                    "candidate_album": "Studio Album",
+                    "candidate_genres": ["Synthpop"],
+                    "candidate_year": 2018,
+                    "candidate_duration_sec": 3.0,
+                    "cover_art_url": None,
+                    "score": 0.94,
+                    "score_breakdown": {
+                        "field_sources": {
+                            "title": "musicbrainz",
+                            "artist": "musicbrainz",
+                            "album": "musicbrainz",
+                            "year": "musicbrainz",
+                            "genres": ["musicbrainz"],
+                        }
+                    },
+                }
+            ]
+        if "Review" in title:
+            return [
+                {
+                    "provider": "musicbrainz",
+                    "mb_recording_id": "mb-2",
+                    "mb_release_id": None,
+                    "candidate_title": "Proposed Review Song",
+                    "candidate_artist": "Maybe Artist",
+                    "candidate_album": None,
+                    "candidate_genres": [],
+                    "candidate_year": None,
+                    "candidate_duration_sec": 3.0,
+                    "cover_art_url": None,
+                    "score": 0.75,
+                    "score_breakdown": {"field_sources": {"title": "musicbrainz"}},
+                }
+            ]
+        raise RuntimeError("MusicBrainz returned HTTP 503 after 1 attempt(s)")
+
+    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb):
+        res = runner.invoke(app, ["enrich", "--no-gemini"], env={"COLUMNS": "200"})
+
+    assert res.exit_code == 0, res.output
+    out = " ".join(res.output.split())
+    assert "Providers: AcoustID off | MusicBrainz on | Gemini off" in out
+    assert "[musicbrainz 0.94] Canonical Artist — Clean [Official] Song (album, 2018, genres)" in out
+    assert "[musicbrainz 0.75] Maybe Artist — Proposed Review Song (raw: Review Candidate)" in out
+    assert "[mb:503] Failing Track" in out
+    assert "Sources: 2 musicbrainz, 1 youtube" in out
+    assert "Cover art: 0/3" in out
+
+    log_text = (lib / ".playlist_sync.log").read_text(encoding="utf-8")
+    assert "auto_tagged via musicbrainz" in log_text
+    assert "pending_review" in log_text
+    assert "fallback_retry" in log_text
+    assert "Tier 1 cleaned:" not in log_text
+
+    # With -v, debug logs are also recorded to .playlist_sync.log
+    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb):
+        res_v = runner.invoke(app, ["-v", "enrich", "--no-gemini"], env={"COLUMNS": "200"})
+    assert res_v.exit_code == 0, res_v.output
+    log_text_v = (lib / ".playlist_sync.log").read_text(encoding="utf-8")
+    assert "Tier 1 cleaned:" in log_text_v
+
+
+

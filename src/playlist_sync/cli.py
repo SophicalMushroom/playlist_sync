@@ -6,11 +6,12 @@ import logging
 import shutil
 from datetime import date
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import typer
 from rich import box
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
@@ -145,6 +146,189 @@ def _print_bullet_section(title: str, items: list[str], style: str = "cyan") -> 
         console.print(f"  [dim]•[/dim] {item}")
 
 
+def _format_artist_title(artist: Optional[str], title: Optional[str], fallback: str) -> str:
+    if artist and title:
+        return f"{artist} — {title}"
+    return title or fallback
+
+
+def _build_enrich_ui_callbacks(total: int) -> tuple[
+    Callable[[dict[str, Any], str], None],
+    Callable[[str, dict[str, Any]], None],
+    dict[str, Any],
+]:
+    """Build Rich console progress/phase callbacks and a shared stats container for batch enrichment."""
+    counts: dict[str, int] = {
+        "auto_tagged": 0,
+        "pending_review": 0,
+        "fallback_only": 0,
+        "fallback_retry": 0,
+        "error": 0,
+        "skipped_locked": 0,
+    }
+    summary: dict[str, Any] = {"counts": counts}
+    seen = 0
+
+    def _progress(track: dict[str, Any], status: str) -> None:
+        nonlocal seen
+        seen += 1
+        counts[status] = counts.get(status, 0) + 1
+        meta = track.get("_enrichment") or {}
+        raw_label = meta.get("raw_label") or track.get("title") or track.get("file_path") or f"#{track['id']}"
+        badge = {
+            "auto_tagged": "[green]auto[/green]",
+            "pending_review": "[yellow]review[/yellow]",
+            "fallback_only": "[dim]fallback[/dim]",
+            "fallback_retry": "[yellow]retry[/yellow]",
+            "error": "[red]error[/red]",
+            "skipped_locked": "[dim]locked[/dim]",
+        }.get(status, escape(status))
+
+        if status == "auto_tagged":
+            display = _format_artist_title(track.get("artist"), track.get("title"), raw_label)
+            src = meta.get("source_label") or track.get("enrichment_source") or "?"
+            score = meta.get("score")
+            src_tag = f"{src} {score:.2f}" if score is not None else src
+            fields: list[str] = []
+            if meta.get("has_album"):
+                fields.append("album")
+            if meta.get("has_year") and track.get("release_year"):
+                fields.append(str(track["release_year"]))
+            if meta.get("has_genres"):
+                fields.append("genres")
+            cov = meta.get("cover_source")
+            if cov == "musicbrainz":
+                fields.append("art:mb")
+            elif cov == "youtube":
+                fields.append("art:yt")
+            elif cov == "existing_tags":
+                fields.append("art:kept")
+            suffix = f" [dim]({escape(', '.join(fields))})[/dim]" if fields else ""
+            console.print(
+                f"  {escape(f'[{seen}/{total}]')} {badge}   [cyan]{escape(f'[{src_tag}]')}[/cyan] {escape(display)}{suffix}"
+            )
+            return
+
+        if status == "pending_review":
+            prop_src = meta.get("proposed_source") or meta.get("source_label") or "?"
+            prop_score = (
+                meta.get("proposed_score")
+                if meta.get("proposed_score") is not None
+                else meta.get("score")
+            )
+            src_tag = f"{prop_src} {prop_score:.2f}" if prop_score is not None else prop_src
+            proposed_display = _format_artist_title(
+                meta.get("proposed_artist"), meta.get("proposed_title"), raw_label
+            )
+            raw_suffix = (
+                f" [dim](raw: {escape(raw_label)})[/dim]"
+                if meta.get("proposed_title")
+                and proposed_display.casefold() != raw_label.casefold()
+                else ""
+            )
+            console.print(
+                f"  {escape(f'[{seen}/{total}]')} {badge} [cyan]{escape(f'[{src_tag}]')}[/cyan] {escape(proposed_display)}{raw_suffix}"
+            )
+            return
+
+        if status in ("fallback_retry", "fallback_only"):
+            reasons = meta.get("reasons") or (["no_match"] if status == "fallback_only" else [])
+            reason_tag = f"[dim]{escape('[' + ', '.join(reasons) + ']')}[/dim] " if reasons else ""
+            display = _format_artist_title(track.get("artist"), track.get("title"), raw_label)
+            pad = "  " if status == "fallback_retry" else ""
+            console.print(
+                f"  {escape(f'[{seen}/{total}]')} {badge}{pad} {reason_tag}{escape(display)}"
+            )
+            return
+
+        if status == "error":
+            reasons = meta.get("reasons") or []
+            reason_tag = f"[red]{escape('[' + ', '.join(reasons) + ']')}[/red] " if reasons else ""
+            console.print(
+                f"  {escape(f'[{seen}/{total}]')} {badge}  {reason_tag}{escape(raw_label)}"
+            )
+            return
+
+        console.print(f"  {escape(f'[{seen}/{total}]')} {badge} [dim]{escape(raw_label)}[/dim]")
+
+    def _phase(event: str, info: dict[str, Any]) -> None:
+        if event == "run_start":
+            if info.get("offline"):
+                console.print(
+                    "[dim]Providers: offline mode (local/YouTube fallback tags; marked fallback_retry)[/dim]"
+                )
+            else:
+                acoustid_str = "on" if info.get("acoustid_enabled") else "off"
+                gem_str = (
+                    f"on ({info['gemini_model']})" if info.get("gemini_enabled") else "off"
+                )
+                console.print(
+                    f"[dim]Providers: AcoustID {acoustid_str} | MusicBrainz on | "
+                    f"Gemini {escape(gem_str)} | batch={info['chunk_size']}[/dim]"
+                )
+        elif event == "chunk_start" and info.get("total_chunks", 0) > 1:
+            console.print(
+                f"\n[dim]── Batch {info['chunk']}/{info['total_chunks']} "
+                f"(tracks {info['start']}–{info['end']}) ──[/dim]"
+            )
+        elif event == "gemini_start":
+            console.print(
+                f"  [dim]Querying Gemini ({escape(info['model'])}) for {info['count']} track(s)…[/dim]"
+            )
+        elif event == "gemini_done":
+            parts = [f"{info['matches']} match(es)", f"{info['not_found']} not found"]
+            if info.get("failed"):
+                parts.append(f"{info['failed']} failed")
+            console.print(f"  [dim]Gemini batch: {', '.join(parts)}[/dim]")
+        elif event == "chunk_done" and info.get("total_chunks", 0) > 1:
+            console.print(
+                f"  [dim]Batch {info['chunk']}/{info['total_chunks']} saved ({info['elapsed_sec']:.1f}s)[/dim]"
+            )
+        elif event == "run_done":
+            summary.update(info)
+
+    return _progress, _phase, summary
+
+
+def _print_enrich_summary(summary: dict[str, Any]) -> None:
+    """Print provider breakdown, cover art coverage, elapsed time, and tripped breakers."""
+    source_counts = summary.get("source_counts") or {}
+    if source_counts:
+        ordered = sorted(source_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        src_str = ", ".join(f"{cnt} {name}" for name, cnt in ordered)
+        console.print(f"[dim]Sources: {escape(src_str)}[/dim]")
+
+    cover_counts = summary.get("cover_counts") or {}
+    processed = sum(
+        cnt
+        for k, cnt in (summary.get("counts") or {}).items()
+        if k not in ("error", "skipped_locked")
+    )
+    if processed:
+        mb_cov = cover_counts.get("musicbrainz", 0)
+        yt_cov = cover_counts.get("youtube", 0)
+        kept_cov = cover_counts.get("existing_tags", 0)
+        attached = mb_cov + yt_cov + kept_cov
+        cov_parts: list[str] = []
+        if mb_cov:
+            cov_parts.append(f"{mb_cov} MusicBrainz")
+        if yt_cov:
+            cov_parts.append(f"{yt_cov} YouTube")
+        if kept_cov:
+            cov_parts.append(f"{kept_cov} existing")
+        cov_detail = f" ({', '.join(cov_parts)})" if cov_parts else ""
+        elapsed = summary.get("elapsed_sec")
+        elapsed_str = f" | Elapsed: {elapsed:.1f}s" if elapsed is not None else ""
+        console.print(
+            f"[dim]Cover art: {attached}/{processed}{cov_detail}{elapsed_str}[/dim]"
+        )
+
+    breakers = summary.get("breakers_tripped") or {}
+    if breakers:
+        breaker_str = "; ".join(f"{name} ({reason})" for name, reason in breakers.items())
+        console.print(f"[yellow]Circuit breakers opened:[/yellow] {escape(breaker_str)}")
+
+
 @app.callback()
 def main_callback(
     ctx: typer.Context,
@@ -152,7 +336,10 @@ def main_callback(
         None, "--library", "-l", help="Path to the master Songs directory."
     ),
     verbose: bool = typer.Option(
-        False, "--verbose", "-v", help="Show detailed debug logs."
+        False,
+        "--verbose",
+        "-v",
+        help="Show detailed debug logs in the console (info/debug trail is saved to .playlist_sync.log).",
     ),
     version: bool = typer.Option(
         False, "--version", help="Show version and exit.", is_eager=True
@@ -415,7 +602,10 @@ def enrich(
         help="Skip online lookups (MusicBrainz/AcoustID/Gemini) and apply local/YouTube fallback tags marked for later retry.",
     ),
 ) -> None:
-    """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks."""
+    """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks.
+
+    Prints active providers, batch milestones, and per-track match source, score, and retry/review reasons. Full decision details are written to .playlist_sync.log (pass -v to also stream debug logs to the console).
+    """
     with _open_db(ctx) as db:
         tracks = db.list_tracks(statuses=("active", "orphaned"))
         target_statuses = (
@@ -436,30 +626,7 @@ def enrich(
             return
 
         console.print(f"Enriching [bold]{len(queue)}[/bold] track(s)… (Ctrl+C anytime to stop safely)")
-        counts = {
-            "auto_tagged": 0,
-            "pending_review": 0,
-            "fallback_only": 0,
-            "fallback_retry": 0,
-            "error": 0,
-            "skipped_locked": 0,
-        }
-        seen = 0
-
-        def _progress(track: dict[str, Any], status: str) -> None:
-            nonlocal seen
-            seen += 1
-            counts[status] = counts.get(status, 0) + 1
-            label = track.get("title") or track.get("file_path") or f"#{track['id']}"
-            badge = {
-                "auto_tagged": "[green]auto[/green]",
-                "pending_review": "[yellow]review[/yellow]",
-                "fallback_only": "[dim]fallback[/dim]",
-                "fallback_retry": "[yellow]retry[/yellow]",
-                "error": "[red]error[/red]",
-                "skipped_locked": "[dim]locked[/dim]",
-            }.get(status, status)
-            console.print(f"  [{seen}/{len(queue)}] {badge} {label}")
+        _progress, _phase, summary = _build_enrich_ui_callbacks(len(queue))
 
         if not offline:
             try:
@@ -476,6 +643,7 @@ def enrich(
                 use_gemini=not no_gemini,
                 offline=offline,
                 progress_cb=_progress,
+                phase_cb=_phase,
             )
         except AcoustIDSetupError as exc:
             console.print(f"[red]Error:[/red] {exc}")
@@ -483,6 +651,7 @@ def enrich(
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted — progress saved so far.[/yellow]")
 
+        counts = summary["counts"]
         write_m3u8(db)
         console.print(
             f"\nDone: [green]{counts['auto_tagged']} auto-tagged[/green], "
@@ -491,6 +660,7 @@ def enrich(
             f"[yellow]{counts['fallback_retry']} fallback (retry later)[/yellow], "
             f"[red]{counts['error']} error(s)[/red]."
         )
+        _print_enrich_summary(summary)
         _notify_pending_reviews(db)
 
 
@@ -913,11 +1083,20 @@ def add(
         pending_reviews = 0
         if not no_enrich and added_track_ids:
             rows = [r for r in (db.get_track(tid) for tid in added_track_ids) if r]
+            console.print(f"\nEnriching [bold]{len(rows)}[/bold] added track(s)…")
+            _progress, _phase, summary = _build_enrich_ui_callbacks(len(rows))
             try:
-                statuses = enrich_tracks_batch(db, rows, use_gemini=not no_gemini)
+                statuses = enrich_tracks_batch(
+                    db,
+                    rows,
+                    use_gemini=not no_gemini,
+                    progress_cb=_progress,
+                    phase_cb=_phase,
+                )
             except AcoustIDSetupError as exc:
                 console.print(f"[red]Error:[/red] {exc}")
                 raise typer.Exit(code=1)
+            _print_enrich_summary(summary)
             pending_reviews = sum(1 for s in statuses.values() if s == "pending_review")
 
         write_m3u8(db)

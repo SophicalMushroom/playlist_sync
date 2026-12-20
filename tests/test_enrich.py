@@ -1441,3 +1441,119 @@ def test_fallback_only_records_youtube_provenance(
         },
     }
 
+
+def test_enrich_tracks_batch_emits_phase_events_and_updated_progress_metadata(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    make_mp3(lib_dir / "Artist - Track A [Official Video].mp3", frames=120)
+    make_mp3(lib_dir / "Track B.mp3", frames=120)
+    with db.transaction():
+        tid_a = db.insert_track(
+            youtube_id="yta",
+            file_path="Artist - Track A [Official Video].mp3",
+            source="youtube",
+            status="active",
+            position=1,
+            raw_yt_title="Artist - Track A [Official Video]",
+        )
+        tid_b = db.insert_track(
+            youtube_id="ytb",
+            file_path="Track B.mp3",
+            source="youtube",
+            status="active",
+            position=2,
+            raw_yt_title="Track B",
+        )
+        db.set_setting("gemini_api_key", "fake-key")
+
+    def _fake_mb(title: str, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        if "Track A" in title:
+            return [
+                {
+                    "provider": "musicbrainz",
+                    "mb_recording_id": "mb-a",
+                    "mb_release_id": "rel-a",
+                    "candidate_title": "Track A",
+                    "candidate_artist": "Real Artist",
+                    "candidate_album": "Debut Album",
+                    "candidate_genres": ["Electronic"],
+                    "candidate_year": 2020,
+                    "candidate_duration_sec": 3.0,
+                    "cover_art_url": None,
+                    "score": 0.95,
+                    "score_breakdown": {
+                        "title_sim": 1.0,
+                        "field_sources": {
+                            "title": "musicbrainz",
+                            "artist": "musicbrainz",
+                            "album": "musicbrainz",
+                            "year": "musicbrainz",
+                            "genres": ["musicbrainz"],
+                        },
+                    },
+                }
+            ]
+        return []
+
+    def _fake_resolve(items: Any, **_kwargs: Any) -> GeminiBatchOutcome:
+        return GeminiBatchOutcome(
+            results={
+                item.item_id: GeminiMatchResult(
+                    item_id=item.item_id,
+                    match_status="match",
+                    title="Track B (Original)",
+                    artists=["Artist B"],
+                    confidence=0.82,
+                )
+                for item in items
+            }
+        )
+
+    monkeypatch.setattr("playlist_sync.enrich.search_musicbrainz", _fake_mb)
+    monkeypatch.setattr("playlist_sync.enrich.resolve_batches", _fake_resolve)
+
+    progress_events: list[tuple[dict[str, Any], str]] = []
+    phase_events: list[tuple[str, dict[str, Any]]] = []
+    tracks = [db.get_track(tid_a), db.get_track(tid_b)]
+    statuses = enrich_tracks_batch(
+        db,
+        tracks,
+        session=_no_mb_session(),
+        gemini_chunk_size=1,
+        progress_cb=lambda t, s: progress_events.append((t, s)),
+        phase_cb=lambda ev, info: phase_events.append((ev, info)),
+    )
+
+    assert statuses == {tid_a: "auto_tagged", tid_b: "pending_review"}
+    event_names = [ev for ev, _ in phase_events]
+    assert event_names[0] == "run_start"
+    assert event_names.count("chunk_start") == 2
+    assert event_names.count("chunk_done") == 2
+    assert "gemini_start" in event_names
+    assert "gemini_done" in event_names
+    assert event_names[-1] == "run_done"
+
+    run_done = phase_events[-1][1]
+    assert run_done["counts"]["auto_tagged"] == 1
+    assert run_done["counts"]["pending_review"] == 1
+    assert run_done["source_counts"] == {"musicbrainz": 1, "gemini": 1}
+    assert run_done["breakers_tripped"] == {}
+
+    by_id = {t["id"]: (t, s) for t, s in progress_events}
+    track_a, status_a = by_id[tid_a]
+    assert status_a == "auto_tagged"
+    assert track_a["artist"] == "Real Artist"
+    assert track_a["title"] == "Track A"
+    assert track_a["_enrichment"]["source_label"] == "musicbrainz"
+    assert track_a["_enrichment"]["has_album"] is True
+    assert track_a["_enrichment"]["has_year"] is True
+
+    track_b, status_b = by_id[tid_b]
+    assert status_b == "pending_review"
+    assert track_b["_enrichment"]["proposed_title"] == "Track B (Original)"
+    assert track_b["_enrichment"]["proposed_artist"] == "Artist B"
+    assert track_b["_enrichment"]["proposed_source"] == "gemini"
+
+

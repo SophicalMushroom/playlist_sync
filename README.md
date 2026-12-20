@@ -282,8 +282,9 @@ playlist-sync export "E:/Music" --numbered -y
 playlist-sync doctor
 playlist-sync doctor --fix
 
-# Run any command with verbose debug logging (also saved to Songs/.playlist_sync.log)
+# Run any command with verbose debug logging on console (info trail is always saved to Songs/.playlist_sync.log)
 playlist-sync -v sync --dry-run
+playlist-sync -v enrich --limit 20
 
 # Reconcile only local Explorer drops/deletes without contacting YouTube
 playlist-sync sync --skip-youtube
@@ -349,6 +350,7 @@ Tier 5 — Finalize ID3 + SQLite:
 - **Circuit breakers & rate limits:** AcoustID is rate-limited to `0.4s` between requests and opens its run-level breaker after **3 consecutive** API/network failures (`FingerprintGenerationError` skips only the unreadable file without tripping the breaker). MusicBrainz recording lookups (Tier 2) and text searches (Tier 3) share the `1.1s` limiter and a run-level breaker that opens after **3 consecutive** transient failures (`503`, `429`, `5xx`, network/JSON error). Gemini opens its breaker after **1 failed batch** (once its retries are exhausted). Remaining tracks in the run skip open providers and fall back to `fallback_retry`.
 - **Cover art & release-group fallbacks:** Every path (auto-tag, review acceptance, fallback) keeps existing embedded art untouched -> Cover Art Archive **release** cover (`/release/{id}/front-500`) -> Cover Art Archive **release-group** cover (`/release-group/{id}/front-500`) -> cropped square YouTube thumbnail -> skip if none. Release year prefers the picked release's `date`, falling back to `release-group.first-release-date`, then Tier 1 metadata.
 - **MusicBrainz 503 / rate limits:** By default, each search or recording lookup makes one attempt; run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database).
+- **Progress output & audit logs:** `enrich` (and `add` when enriching) prints active providers, batch/Gemini progress, and per-track outcomes (`auto` with winning provider, confidence score, enriched fields, and cover source; `review` with proposed candidate, score, and raw title; `retry`/`fallback` with compact reason codes such as `mb:breaker`, `mb:503`, `gemini:empty`, `offline`, or `no_match`), followed by a run summary of sources, cover art coverage, elapsed time, and any tripped circuit breakers. `Songs/.playlist_sync.log` always records the `INFO` decision trail for every track, and passing `-v` / `--verbose` includes `DEBUG` query strings, candidate score breakdowns, and per-field provenance.
 
 Common `enrich` options:
 
