@@ -611,12 +611,18 @@ class LibraryDB:
     def find_tracks(
         self, query: str, include_removed: bool = False
     ) -> list[dict[str, Any]]:
-        """Resolve a song by 1-based position, #id, youtube_id, or title/path substring."""
+        """Resolve a song by 1-based position, #id / id:<num>, youtube_id, or title/path substring."""
         q = query.strip()
         statuses = ("active", "orphaned", "removed") if include_removed else ("active", "orphaned")
 
         if q.startswith("#") and q[1:].isdigit():
             t = self.get_track(int(q[1:]))
+            if t and (include_removed or t["status"] != "removed"):
+                return [t]
+            return []
+
+        if q.lower().startswith("id:") and q[3:].isdigit():
+            t = self.get_track(int(q[3:]))
             if t and (include_removed or t["status"] != "removed"):
                 return [t]
             return []

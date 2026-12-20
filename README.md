@@ -67,7 +67,7 @@ playlist-sync list --review-pending
 playlist-sync status
 ```
 
-**Referencing a song:** Commands that take a `SONG` (`tag`, `move`, `remove`, and the `--after` / `--before` options) accept its 1-based position (the **Pos** column in `list`, e.g. `playlist-sync tag 52 --genre "Pop"`), `#<id>` (database ID), a YouTube video ID, or part of the title/filename (e.g. `"Popcorn"`). If a title matches more than one track, you are shown the matches and asked to pick one. Positions shift after `move` or `remove`, so check `playlist-sync list` first. (`restore` only searches removed tracks, so it takes `#<id>`, a YouTube ID, or a title instead of a position.)
+**Referencing a song:** Commands that take a `SONG` (`tag`, `move`, `remove`, and the `--after` / `--before` options) accept its 1-based position (the **Pos** column in `list`, e.g. `playlist-sync tag 52 --genre "Pop"`), `#<id>` or `id:<id>` (database track ID, e.g. `id:665`), a YouTube video ID, or part of the title/filename (e.g. `"Popcorn"`). If a title matches more than one track, you are shown the matches and asked to pick one (in `tag`, you can also enter `a` to select all matches). Positions shift after `move` or `remove`, so check `playlist-sync list` first. (`restore` only searches removed tracks, so it takes `#<id>` / `id:<id>`, a YouTube ID, or a title instead of a position.)
 
 ### 4. Add local MP3s at a specific position
 
@@ -103,7 +103,11 @@ playlist-sync move "Rare Track" --bottom
 ### 6. Edit ID3 tags manually
 
 ```bash
-# Fix tags and lock the track against future auto-enrichment
+# Interactively edit one or more tracks by name, position, or track ID (#id / id:<id>)
+# (behaves like the 'e' edit option in 'review' and locks each track)
+playlist-sync tag "Popcorn 2002" 52 id:665
+
+# Or fix tags non-interactively across one or more tracks and lock them
 playlist-sync tag "Popcorn 2002" --title "Popcorn" --artist "Fisher Price" --year 2002
 
 # Set multiple genres (replaces the track's current genre list)

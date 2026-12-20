@@ -682,4 +682,263 @@ def test_cli_enrich_logs_informative_progress_summary_and_log_file(
     assert "Tier 1 cleaned:" in log_text_v
 
 
+def test_cli_tag_interactive_list_by_name_order_and_track_id(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLMTAG", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "First.mp3")
+    make_mp3(lib / "Second.mp3")
+    make_mp3(lib / "Third.mp3")
+
+    prov = {
+        "match": "musicbrainz",
+        "providers": ["musicbrainz"],
+        "fields": {
+            "title": "musicbrainz",
+            "artist": "musicbrainz",
+            "album": "musicbrainz",
+            "year": "musicbrainz",
+            "genres": ["musicbrainz"],
+            "cover": None,
+        },
+    }
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid1 = db.insert_track(
+                youtube_id="yt1",
+                file_path="First.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Alpha Song",
+                artist="Orig A",
+                album="Orig Album",
+                genres=["House"],
+                release_year=2010,
+                enrichment_status="pending_review",
+                enrichment_source="musicbrainz",
+                enrichment_provenance=prov,
+            )
+            db.replace_pending_candidates(
+                tid1,
+                [
+                    {
+                        "provider": "musicbrainz",
+                        "mb_recording_id": "rec-1",
+                        "mb_release_id": None,
+                        "candidate_title": "Other",
+                        "candidate_artist": "Other",
+                        "candidate_album": None,
+                        "candidate_genres": [],
+                        "candidate_year": None,
+                        "candidate_duration_sec": None,
+                        "cover_art_url": None,
+                        "score": 0.7,
+                    }
+                ],
+            )
+            tid2 = db.insert_track(
+                youtube_id=None,
+                file_path="Second.mp3",
+                source="manual",
+                status="active",
+                position=2,
+                title="Beta Song",
+                artist="Orig B",
+            )
+            tid3 = db.insert_track(
+                youtube_id=None,
+                file_path="Third.mp3",
+                source="manual",
+                status="active",
+                position=3,
+                title="Gamma Song",
+                artist="Orig C",
+            )
+
+    # Pass a mixed list: title name, order position, id:<num>, and a duplicate #id that deduplicates cleanly
+    prompts = "\n".join(
+        [
+            # Track 1 (Alpha Song): edit Title and Year, keep Artist, Album, Genres
+            "Alpha Fixed",
+            "",
+            "",
+            "",
+            "2012",
+            # Track 2 (Pos 2): edit Artist and Genres, keep Title, blank Album and Year
+            "",
+            "Artist B",
+            "",
+            "Trance, Progressive",
+            "",
+            # Track 3 (id:<tid3>): edit Title and Album
+            "Gamma Fixed",
+            "",
+            "Gamma LP",
+            "",
+            "2021",
+        ]
+    ) + "\n"
+
+    res = runner.invoke(
+        app,
+        ["tag", "Alpha Song", "2", f"id:{tid3}", f"#{tid1}"],
+        input=prompts,
+    )
+    assert res.exit_code == 0, res.output
+    assert "Editing 3 track(s)" in res.output
+
+    with LibraryDB.open(lib) as db:
+        t1 = db.get_track(tid1)
+        assert t1["title"] == "Alpha Fixed"
+        assert t1["artist"] == "Orig A"
+        assert t1["album"] == "Orig Album"
+        assert t1["genres"] == ["House"]
+        assert t1["release_year"] == 2012
+        assert t1["tags_locked"] == 1
+        assert t1["enrichment_status"] == "reviewed"
+        assert t1["enrichment_source"] == "manual"
+        assert t1["enrichment_provenance"]["fields"] == {
+            "title": "manual",
+            "artist": "musicbrainz",
+            "album": "musicbrainz",
+            "year": "manual",
+            "genres": ["musicbrainz"],
+            "cover": None,
+        }
+        assert db.get_pending_reviews() == []
+
+        t2 = db.get_track(tid2)
+        assert t2["title"] == "Beta Song"
+        assert t2["artist"] == "Artist B"
+        assert t2["genres"] == ["Trance", "Progressive"]
+        assert t2["tags_locked"] == 1
+
+        t3 = db.get_track(tid3)
+        assert t3["title"] == "Gamma Fixed"
+        assert t3["album"] == "Gamma LP"
+        assert t3["release_year"] == 2021
+        assert t3["tags_locked"] == 1
+
+    info1 = read_mp3_info(lib / "First.mp3")
+    assert info1["title"] == "Alpha Fixed"
+    assert info1["release_year"] == 2012
+    info2 = read_mp3_info(lib / "Second.mp3")
+    assert info2["artist"] == "Artist B"
+    assert info2["genres"] == ["Trance", "Progressive"]
+    info3 = read_mp3_info(lib / "Third.mp3")
+    assert info3["title"] == "Gamma Fixed"
+    assert info3["album"] == "Gamma LP"
+    assert info3["release_year"] == 2021
+
+
+def test_cli_tag_comma_list_all_matches_and_batch_flags(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLBTAG", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "One.mp3")
+    make_mp3(lib / "Two.mp3")
+
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid1 = db.insert_track(
+                youtube_id=None,
+                file_path="One.mp3",
+                source="manual",
+                status="active",
+                position=1,
+                title="Morrison One",
+                release_year=2007,
+            )
+            tid2 = db.insert_track(
+                youtube_id=None,
+                file_path="Two.mp3",
+                source="manual",
+                status="active",
+                position=2,
+                title="Morrison Two",
+                release_year=2008,
+            )
+
+    # Multi-match 'a' selects all matching tracks in batch flag mode
+    res = runner.invoke(app, ["tag", "Morrison", "--genre", "Progressive House"], input="a\n")
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        assert db.get_track(tid1)["genres"] == ["Progressive House"]
+        assert db.get_track(tid2)["genres"] == ["Progressive House"]
+    # Existing release_year on MP3 is preserved even when --year is omitted
+    assert read_mp3_info(lib / "One.mp3")["release_year"] == 2007
+    assert read_mp3_info(lib / "Two.mp3")["release_year"] == 2008
+
+    # Comma-separated string of position and #id works too
+    res_unlock = runner.invoke(app, ["tag", f"1, #{tid2}", "--unlock"])
+    assert res_unlock.exit_code == 0, res_unlock.output
+    with LibraryDB.open(lib) as db:
+        assert db.get_track(tid1)["tags_locked"] == 0
+        assert db.get_track(tid2)["tags_locked"] == 0
+
+
+def test_cli_review_manual_edit_option_updates_and_preserves_year(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLREVE", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Hydrology.mp3")
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id="yt_hyd",
+                file_path="Hydrology.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Hydrology",
+                artist="Glenn Morrison",
+                release_year=2007,
+                enrichment_status="pending_review",
+                enrichment_confidence=0.8,
+            )
+            db.replace_pending_candidates(
+                tid,
+                [
+                    {
+                        "provider": "musicbrainz",
+                        "mb_recording_id": "rec-h",
+                        "mb_release_id": None,
+                        "candidate_title": "Hydrology",
+                        "candidate_artist": "Glenn Morrison",
+                        "candidate_album": None,
+                        "candidate_genres": [],
+                        "candidate_year": 2007,
+                        "candidate_duration_sec": None,
+                        "cover_art_url": None,
+                        "score": 0.8,
+                    }
+                ],
+            )
+
+    prompts = "e\nHydrology (Original Mix)\nGlenn Morrison\nHydrology EP\nProgressive House\n"
+    res = runner.invoke(app, ["review"], input=prompts)
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        t = db.get_track(tid)
+        assert t["title"] == "Hydrology (Original Mix)"
+        assert t["album"] == "Hydrology EP"
+        assert t["genres"] == ["Progressive House"]
+        assert t["release_year"] == 2007
+        assert t["tags_locked"] == 1
+    assert read_mp3_info(lib / "Hydrology.mp3")["release_year"] == 2007
+
+
 

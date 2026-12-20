@@ -227,3 +227,29 @@ def test_new_libraries_start_at_schema_v4(lib_dir: Path) -> None:
         db.conn.commit()
     finally:
         db.close()
+
+
+def test_find_tracks_supports_position_hash_id_and_id_prefix(lib_dir: Path) -> None:
+    with LibraryDB.init_new(lib_dir, "https://www.youtube.com/playlist?list=PLFIND") as db:
+        with db.transaction():
+            tid1 = db.insert_track(
+                youtube_id="yt1",
+                file_path="First.mp3",
+                source="youtube",
+                status="active",
+                position=2,
+                title="First Song",
+            )
+            tid2 = db.insert_track(
+                youtube_id=None,
+                file_path="Second.mp3",
+                source="manual",
+                status="active",
+                position=1,
+                title="Second Song",
+            )
+        assert [t["id"] for t in db.find_tracks("2")] == [tid1]
+        assert [t["id"] for t in db.find_tracks(f"#{tid1}")] == [tid1]
+        assert [t["id"] for t in db.find_tracks(f"id:{tid2}")] == [tid2]
+        assert [t["id"] for t in db.find_tracks(f"ID:{tid1}")] == [tid1]
+        assert [t["id"] for t in db.find_tracks("Second")] == [tid2]

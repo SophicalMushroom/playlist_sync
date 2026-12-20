@@ -103,6 +103,26 @@ def _notify_pending_reviews(db: LibraryDB) -> None:
         )
 
 
+def _print_match_table(query: str, matches: list[dict[str, Any]]) -> None:
+    table = Table(title=f"Multiple matches for '{query}'", box=box.SIMPLE)
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("ID", style="dim", justify="right")
+    table.add_column("Pos", justify="right")
+    table.add_column("Title", style="bold")
+    table.add_column("Artist")
+    table.add_column("Status")
+    for idx, t in enumerate(matches, start=1):
+        table.add_row(
+            str(idx),
+            f"#{t['id']}",
+            str(t["position"] or "-"),
+            t.get("title") or t.get("file_path") or "",
+            t.get("artist") or "",
+            f"{t['source']}/{t['status']}",
+        )
+    console.print(table)
+
+
 def _resolve_single_track(
     db: LibraryDB, query: str, *, include_removed: bool = False
 ) -> dict[str, Any]:
@@ -113,21 +133,7 @@ def _resolve_single_track(
     if len(matches) == 1:
         return matches[0]
 
-    table = Table(title=f"Multiple matches for '{query}'", box=box.SIMPLE)
-    table.add_column("#", style="cyan", justify="right")
-    table.add_column("Pos", justify="right")
-    table.add_column("Title", style="bold")
-    table.add_column("Artist")
-    table.add_column("Status")
-    for idx, t in enumerate(matches, start=1):
-        table.add_row(
-            str(idx),
-            str(t["position"] or "-"),
-            t.get("title") or t.get("file_path") or "",
-            t.get("artist") or "",
-            f"{t['source']}/{t['status']}",
-        )
-    console.print(table)
+    _print_match_table(query, matches)
     choice = IntPrompt.ask(
         "Select match number (0 to cancel)",
         default=0,
@@ -136,6 +142,69 @@ def _resolve_single_track(
     if choice < 1 or choice > len(matches):
         raise typer.Abort()
     return matches[choice - 1]
+
+
+def _expand_song_queries(db: LibraryDB, queries: list[str]) -> list[str]:
+    expanded: list[str] = []
+    for raw in queries:
+        q = raw.strip()
+        if not q:
+            continue
+        if "," in q and not db.find_tracks(q):
+            parts = [part.strip() for part in q.split(",") if part.strip()]
+            if parts:
+                expanded.extend(parts)
+                continue
+        expanded.append(q)
+    return expanded
+
+
+def _resolve_tracks(
+    db: LibraryDB, queries: list[str], *, include_removed: bool = False
+) -> list[dict[str, Any]]:
+    expanded = _expand_song_queries(db, queries)
+    if not expanded:
+        console.print("[red]Provide at least one song name, position, or #id.[/red]")
+        raise typer.Exit(code=1)
+
+    resolved: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    for query in expanded:
+        matches = db.find_tracks(query, include_removed=include_removed)
+        if not matches:
+            console.print(f"[red]No track found matching:[/red] {query}")
+            raise typer.Exit(code=1)
+        if len(matches) == 1:
+            selected = [matches[0]]
+        else:
+            _print_match_table(query, matches)
+            while True:
+                raw_choice = (
+                    Prompt.ask(
+                        "Select match number, 'a' for all, or 0 to cancel",
+                        default="0",
+                        console=console,
+                    )
+                    .strip()
+                    .lower()
+                )
+                if raw_choice in {"a", "all"}:
+                    selected = matches
+                    break
+                if raw_choice.isdigit():
+                    num = int(raw_choice)
+                    if num == 0:
+                        raise typer.Abort()
+                    if 1 <= num <= len(matches):
+                        selected = [matches[num - 1]]
+                        break
+                console.print(f"[yellow]Enter 1-{len(matches)}, 'a' for all, or 0 to cancel.[/yellow]")
+        for t in selected:
+            tid = int(t["id"])
+            if tid not in seen_ids:
+                seen_ids.add(tid)
+                resolved.append(t)
+    return resolved
 
 
 def _print_bullet_section(title: str, items: list[str], style: str = "cyan") -> None:
@@ -708,8 +777,8 @@ def review(ctx: typer.Context) -> None:
                     else f"Score: {cand['score']:.2f}"
                 )
                 console.print(
-                    f"  [cyan][{c_idx}][/cyan] [bold]{cand.get('candidate_title')}[/bold] — "
-                    f"{cand.get('candidate_artist') or '?'}  "
+                    f"  [cyan][{c_idx}][/cyan] [dim]Title:[/dim] [bold]{cand.get('candidate_title') or '?'}[/bold] "
+                    f"[dim]| Artist:[/dim] {cand.get('candidate_artist') or '?'}  "
                     f"[dim]| Provider: {provider_label} "
                     f"| Album: {cand.get('candidate_album') or '-'} "
                     f"| Genres: {', '.join(cand.get('candidate_genres') or []) or '-'} "
@@ -858,49 +927,18 @@ def review(ctx: typer.Context) -> None:
                 console.print("[green]Accepted and locked.[/green]\n")
 
             elif choice == "e":
-                new_title = Prompt.ask("Title", default=track.get("title") or "", console=console)
-                new_artist = Prompt.ask("Artist", default=track.get("artist") or "", console=console)
-                new_album = Prompt.ask("Album", default=track.get("album") or "", console=console)
-                new_genres = normalize_genres(
-                    Prompt.ask(
-                        "Genres (comma-separated)",
-                        default=", ".join(track.get("genres") or []),
-                        console=console,
-                    )
-                )
-                prev_fields = _existing_field_sources(track, read_mp3_info(mp3_path))
-                provenance = build_provenance(
-                    "manual",
-                    {
-                        "title": "manual" if new_title.strip() else None,
-                        "artist": "manual" if new_artist.strip() else None,
-                        "album": "manual" if new_album.strip() else None,
-                        "year": prev_fields.get("year") if track.get("release_year") else None,
-                        "genres": ["manual"] if new_genres else [],
-                        "cover": prev_fields.get("cover"),
-                    },
-                )
-                write_mp3_tags(
+                edited = _prompt_manual_edit_fields(track, include_year=False)
+                _apply_manual_tag_update(
+                    db,
+                    track,
                     mp3_path,
-                    title=new_title,
-                    artist=new_artist,
-                    album=new_album,
-                    genres=new_genres,
-                    clear_blank_standard=True,
+                    title=edited["title"],
+                    artist=edited["artist"],
+                    album=edited["album"],
+                    genres=edited["genres"],
+                    lock=True,
+                    reject_pending=True,
                 )
-                with db.transaction():
-                    db.reject_all_pending_candidates(track["id"])
-                    db.update_track(
-                        track["id"],
-                        title=new_title.strip() or None,
-                        artist=new_artist.strip() or None,
-                        album=new_album.strip() or None,
-                        genres=new_genres,
-                        enrichment_status="reviewed",
-                        enrichment_source="manual",
-                        enrichment_provenance=provenance,
-                        tags_locked=1,
-                    )
                 changed = True
                 console.print("[green]Saved and locked.[/green]\n")
 
@@ -1158,44 +1196,94 @@ def move(
         )
 
 
-@app.command()
-def tag(
-    ctx: typer.Context,
-    song: str = typer.Argument(..., help="Track position, #id, youtube_id, or title substring."),
-    title: Optional[str] = typer.Option(None, "--title", help="Set ID3 Title."),
-    artist: Optional[str] = typer.Option(None, "--artist", help="Set ID3 Artist."),
-    album: Optional[str] = typer.Option(None, "--album", help="Set ID3 Album."),
-    genre: Optional[str] = typer.Option(
-        None, "--genre", help="Set comma-separated ID3 genres (replaces existing genres)."
-    ),
-    year: Optional[int] = typer.Option(None, "--year", help="Set release year."),
-    art: Optional[Path] = typer.Option(None, "--art", exists=True, help="Image file to embed as cover art."),
-    lock: bool = typer.Option(True, "--lock/--unlock", help="Lock tags against future auto-enrichment."),
-) -> None:
-    """Manually edit a track's ID3 metadata and lock/unlock it from future enrichment."""
-    with _open_db(ctx) as db:
-        track = _resolve_single_track(db, song)
-        mp3_path = db.library_path / track["file_path"]
-        cover_bytes: Optional[bytes] = None
-        if art is not None:
-            from playlist_sync.tagging import crop_thumbnail_square
-            cover_bytes = crop_thumbnail_square(art.read_bytes())
-        genres = normalize_genres(genre) if genre is not None else None
+def _prompt_manual_edit_fields(
+    track: dict[str, Any],
+    *,
+    title_default: Optional[str] = None,
+    artist_default: Optional[str] = None,
+    album_default: Optional[str] = None,
+    genres_default: Optional[list[str]] = None,
+    year_default: Optional[int] = None,
+    include_year: bool = True,
+) -> dict[str, Any]:
+    new_title = Prompt.ask(
+        "Title",
+        default=title_default if title_default is not None else (track.get("title") or ""),
+        console=console,
+    )
+    new_artist = Prompt.ask(
+        "Artist",
+        default=artist_default if artist_default is not None else (track.get("artist") or ""),
+        console=console,
+    )
+    new_album = Prompt.ask(
+        "Album",
+        default=album_default if album_default is not None else (track.get("album") or ""),
+        console=console,
+    )
+    base_genres = genres_default if genres_default is not None else (track.get("genres") or [])
+    new_genres = normalize_genres(
+        Prompt.ask(
+            "Genres (comma-separated)",
+            default=", ".join(base_genres),
+            console=console,
+        )
+    )
+    new_year: Optional[int] = track.get("release_year")
+    if include_year:
+        base_year = year_default if year_default is not None else track.get("release_year")
+        while True:
+            year_raw = Prompt.ask(
+                "Year",
+                default=str(base_year) if base_year is not None else "",
+                console=console,
+            ).strip()
+            if not year_raw or year_raw == "-":
+                new_year = None
+                break
+            if year_raw.isdigit() and 1000 <= int(year_raw) <= 9999:
+                new_year = int(year_raw)
+                break
+            console.print("[yellow]Enter a 4-digit year (e.g. 2020), '-' to clear, or leave blank.[/yellow]")
+    return {
+        "title": new_title,
+        "artist": new_artist,
+        "album": new_album,
+        "genres": new_genres,
+        "year": new_year,
+    }
 
+
+def _apply_manual_tag_update(
+    db: LibraryDB,
+    track: dict[str, Any],
+    mp3_path: Path,
+    *,
+    title: Optional[str] = None,
+    artist: Optional[str] = None,
+    album: Optional[str] = None,
+    genres: Optional[list[str]] = None,
+    release_year: Optional[int] = None,
+    year_set: bool = False,
+    cover_bytes: Optional[bytes] = None,
+    lock: bool = True,
+    reject_pending: bool = True,
+) -> bool:
+    edited_any = any(x is not None for x in (title, artist, album, genres, cover_bytes)) or year_set
+    updates: dict[str, Any] = {"tags_locked": 1 if lock else 0}
+
+    if edited_any:
+        fields = _existing_field_sources(track, read_mp3_info(mp3_path))
         write_mp3_tags(
             mp3_path,
             title=title,
             artist=artist,
             album=album,
             genres=genres,
-            release_year=year,
+            release_year=release_year if year_set else track.get("release_year"),
             cover_bytes=cover_bytes,
             clear_blank_standard=True,
         )
-
-        updates: dict[str, Any] = {"tags_locked": 1 if lock else 0}
-        edited_any = any(x is not None for x in (title, artist, album, genres, year, art))
-        fields = _existing_field_sources(track, read_mp3_info(mp3_path)) if edited_any else {}
         if title is not None:
             cleaned_title = title.strip() or None
             updates["title"] = cleaned_title
@@ -1211,25 +1299,161 @@ def tag(
         if genres is not None:
             updates["genres"] = genres
             fields["genres"] = ["manual"] if genres else []
-        if year is not None:
-            updates["release_year"] = year
-            fields["year"] = "manual"
-        if art is not None and cover_bytes is not None:
+        if year_set:
+            updates["release_year"] = release_year
+            fields["year"] = "manual" if release_year is not None else None
+        if cover_bytes is not None:
             fields["cover"] = "manual"
-        if edited_any:
-            updates["enrichment_source"] = "manual"
-            updates["enrichment_provenance"] = build_provenance("manual", fields)
-        if lock:
-            updates["enrichment_status"] = "reviewed"
+        updates["enrichment_source"] = "manual"
+        updates["enrichment_provenance"] = build_provenance("manual", fields)
 
-        with db.transaction():
-            db.update_track(track["id"], **updates)
+    if lock:
+        updates["enrichment_status"] = "reviewed"
 
-        write_m3u8(db)
-        console.print(
-            f"[green]Updated tags[/green] for '{track.get('file_path')}' "
-            f"({'locked' if lock else 'unlocked'})."
-        )
+    with db.transaction():
+        if reject_pending and lock:
+            db.reject_all_pending_candidates(track["id"])
+        db.update_track(track["id"], **updates)
+
+    return edited_any
+
+
+@app.command()
+def tag(
+    ctx: typer.Context,
+    songs: list[str] = typer.Argument(
+        ...,
+        help="One or more tracks by position (order), #id / id:<num>, youtube_id, or title/artist/filename substring.",
+    ),
+    title: Optional[str] = typer.Option(None, "--title", help="Set ID3 Title."),
+    artist: Optional[str] = typer.Option(None, "--artist", help="Set ID3 Artist."),
+    album: Optional[str] = typer.Option(None, "--album", help="Set ID3 Album."),
+    genre: Optional[str] = typer.Option(
+        None, "--genre", help="Set comma-separated ID3 genres (replaces existing genres)."
+    ),
+    year: Optional[int] = typer.Option(None, "--year", help="Set release year."),
+    art: Optional[Path] = typer.Option(None, "--art", exists=True, help="Image file to embed as cover art."),
+    lock: Optional[bool] = typer.Option(
+        None,
+        "--lock/--unlock",
+        help="Lock or unlock tags against future auto-enrichment (default: lock when editing).",
+    ),
+    edit: bool = typer.Option(
+        False,
+        "--edit",
+        "-e",
+        help="Interactively prompt for tags like review edit mode (default when no tag/lock options are given).",
+    ),
+) -> None:
+    """Edit ID3 metadata for one or more tracks (interactively or via flags) and lock/unlock them."""
+    with _open_db(ctx) as db:
+        tracks = _resolve_tracks(db, songs)
+        any_field_flag = any(x is not None for x in (title, artist, album, genre, year, art))
+        interactive = edit or (not any_field_flag and lock is None)
+        effective_lock = True if lock is None else lock
+
+        cover_bytes: Optional[bytes] = None
+        if art is not None:
+            from playlist_sync.tagging import crop_thumbnail_square
+            cover_bytes = crop_thumbnail_square(art.read_bytes())
+        genres_opt = normalize_genres(genre) if genre is not None else None
+
+        for track in tracks:
+            rel = track.get("file_path")
+            if not rel or not (db.library_path / rel).exists():
+                console.print(f"[red]MP3 file not found on disk for #{track['id']}:[/red] {rel or '(none)'}")
+                raise typer.Exit(code=1)
+
+        changed = False
+        try:
+            if interactive:
+                console.print(
+                    f"Editing [bold cyan]{len(tracks)}[/bold cyan] track(s). "
+                    "[dim]Press Enter to keep current values.[/dim]\n"
+                )
+                for idx, track in enumerate(tracks, start=1):
+                    mp3_path = db.library_path / track["file_path"]
+                    dur = track.get("duration_sec")
+                    dur_str = f"{int(dur // 60)}:{int(dur % 60):02d}" if dur else "?"
+                    pos_str = f"Pos {track['position']}" if track.get("position") is not None else "Pos -"
+                    console.print(
+                        Panel(
+                            f"[bold]File:[/bold] {track.get('file_path')}\n"
+                            f"[bold]Current:[/bold] {track.get('artist') or '(no artist)'} — {track.get('title') or ''}  "
+                            f"[dim]({dur_str})[/dim]\n"
+                            f"[bold]Album:[/bold] {track.get('album') or '-'}  "
+                            f"[bold]Genres:[/bold] {', '.join(track.get('genres') or []) or '-'}  "
+                            f"[bold]Year:[/bold] {track.get('release_year') or '-'}",
+                            title=f"Edit {idx}/{len(tracks)}  ({pos_str} | #{track['id']})",
+                            border_style="cyan",
+                        )
+                    )
+                    edited = _prompt_manual_edit_fields(
+                        track,
+                        title_default=title,
+                        artist_default=artist,
+                        album_default=album,
+                        genres_default=genres_opt,
+                        year_default=year,
+                        include_year=True,
+                    )
+                    new_title = edited["title"]
+                    new_artist = edited["artist"]
+                    new_album = edited["album"]
+                    new_genres = edited["genres"]
+                    new_year = edited["year"]
+
+                    title_arg = new_title if (title is not None or new_title.strip() != (track.get("title") or "").strip()) else None
+                    artist_arg = new_artist if (artist is not None or new_artist.strip() != (track.get("artist") or "").strip()) else None
+                    album_arg = new_album if (album is not None or new_album.strip() != (track.get("album") or "").strip()) else None
+                    genres_arg = new_genres if (genres_opt is not None or new_genres != (track.get("genres") or [])) else None
+                    year_changed = year is not None or new_year != track.get("release_year")
+
+                    was_edited = _apply_manual_tag_update(
+                        db,
+                        track,
+                        mp3_path,
+                        title=title_arg,
+                        artist=artist_arg,
+                        album=album_arg,
+                        genres=genres_arg,
+                        release_year=new_year,
+                        year_set=year_changed,
+                        cover_bytes=cover_bytes,
+                        lock=effective_lock,
+                        reject_pending=True,
+                    )
+                    changed = changed or was_edited
+                    state_label = "locked" if effective_lock else "unlocked"
+                    if was_edited:
+                        console.print(f"[green]Saved and {state_label}.[/green]\n")
+                    else:
+                        console.print(f"[green]Kept current tags ({state_label}).[/green]\n")
+            else:
+                for track in tracks:
+                    mp3_path = db.library_path / track["file_path"]
+                    was_edited = _apply_manual_tag_update(
+                        db,
+                        track,
+                        mp3_path,
+                        title=title,
+                        artist=artist,
+                        album=album,
+                        genres=genres_opt,
+                        release_year=year,
+                        year_set=year is not None,
+                        cover_bytes=cover_bytes,
+                        lock=effective_lock,
+                        reject_pending=True,
+                    )
+                    changed = changed or was_edited
+                    console.print(
+                        f"[green]Updated tags[/green] for '{track.get('file_path')}' "
+                        f"({'locked' if effective_lock else 'unlocked'})."
+                    )
+        finally:
+            if changed:
+                write_m3u8(db)
 
 
 @app.command()
