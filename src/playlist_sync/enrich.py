@@ -46,7 +46,7 @@ CAA_BASE_URL = "https://coverartarchive.org"
 class RateLimiter:
     """Simple monotonic rate limiter (MusicBrainz asks for <= 1 req/sec)."""
 
-    def __init__(self, min_interval: float = 1.05) -> None:
+    def __init__(self, min_interval: float = 1.10) -> None:
         self.min_interval = min_interval
         self._last_call = 0.0
 
@@ -58,7 +58,7 @@ class RateLimiter:
         self._last_call = time.monotonic()
 
 
-_mb_limiter = RateLimiter(1.05)
+_mb_limiter = RateLimiter(1.1)
 
 DEFAULT_DURATION_TOLERANCE_SEC = 60.0
 # Score lost when the duration gap reaches the tolerance; scales linearly from 0
@@ -446,16 +446,35 @@ def prepare_enrichment_context(
     raw_mb_attempts = db.get_setting("musicbrainz_attempts")
     mb_attempts = int(raw_mb_attempts) if raw_mb_attempts is not None else DEFAULT_MUSICBRAINZ_ATTEMPTS
 
-    candidates = search_musicbrainz(
-        parsed.title,
-        parsed.artists,
-        duration_sec,
-        duration_tolerance=dur_tol,
-        max_attempts=mb_attempts,
-        session=session,
-    )
+    try:
+        candidates = search_musicbrainz(
+            parsed.title,
+            parsed.artists,
+            duration_sec,
+            duration_tolerance=dur_tol,
+            max_attempts=mb_attempts,
+            session=session,
+        )
+    except Exception as exc:
+        logger.warning(
+            "MusicBrainz lookup failed for track #%s ('%s'): %s; continuing to next tier",
+            track["id"],
+            parsed.title,
+            exc,
+        )
+        candidates = []
+
     if (not candidates or candidates[0]["score"] < auto_threshold) and acoustid_key:
-        fp_cands = lookup_acoustid(mp3_path, acoustid_key, duration_sec=duration_sec)
+        try:
+            fp_cands = lookup_acoustid(mp3_path, acoustid_key, duration_sec=duration_sec)
+        except Exception as exc:
+            logger.warning(
+                "AcoustID lookup failed for track #%s ('%s'): %s; continuing to next tier",
+                track["id"],
+                parsed.title,
+                exc,
+            )
+            fp_cands = []
         if fp_cands:
             candidates = sorted(candidates + fp_cands, key=lambda c: c["score"], reverse=True)
 
@@ -711,12 +730,23 @@ def enrich_track(
         return _finalize_resolution(db, ctx, None, model, session=session)
 
     gemini_input = _build_gemini_input(ctx)
-    gem_results = query_gemini_batch(
-        [gemini_input], api_key=api_key, model=model, session=gemini_session
-    )
-    gem_result = gem_results.get(ctx.item_id)
-    if gem_result is None:
-        raise GeminiError(f"Gemini returned no usable result for track #{track['id']}")
+    gem_result: Optional[GeminiMatchResult] = None
+    try:
+        gem_results = query_gemini_batch(
+            [gemini_input], api_key=api_key, model=model, session=gemini_session
+        )
+        gem_result = gem_results.get(ctx.item_id)
+        if gem_result is None:
+            logger.warning(
+                "Gemini returned no usable result for track #%s; continuing to next tier",
+                track["id"],
+            )
+    except Exception as exc:
+        logger.warning(
+            "Gemini lookup failed for track #%s: %s; continuing to next tier",
+            track["id"],
+            exc,
+        )
     return _finalize_resolution(db, ctx, gem_result, model, session=session)
 
 
@@ -768,12 +798,12 @@ def finalize_enrichment_contexts(
 
     for ctx in unresolved:
         tid = ctx.track["id"]
-        if gemini_enabled and ctx.item_id not in gemini_results:
-            statuses[tid] = "error"
-            if progress_cb:
-                progress_cb(ctx, "error")
-            continue
         gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
+        if gemini_enabled and gem_result is None:
+            logger.warning(
+                "Gemini returned no usable result for track #%s; continuing to next tier",
+                tid,
+            )
         status = _finalize_resolution(db, ctx, gem_result, model, session=session)
         statuses[tid] = status
         if progress_cb:

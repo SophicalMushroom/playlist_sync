@@ -101,11 +101,11 @@ def test_musicbrainz_persistent_503_leaves_track_pending(
     session = MagicMock()
     session.get.return_value.status_code = 503
 
-    with pytest.raises(requests.HTTPError, match="MusicBrainz.*503"):
-        enrich_track(db, track, session=session)
+    status = enrich_track(db, track, session=session)
 
     assert session.get.call_count == 1
-    assert db.get_track(tid)["enrichment_status"] == "pending"
+    assert status == "fallback_only"
+    assert db.get_track(tid)["enrichment_status"] == "fallback_only"
 
 
 def test_musicbrainz_does_not_retry_other_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -400,10 +400,10 @@ def test_enrich_track_gemini_provider_error_leaves_track_pending(
 
     monkeypatch.setattr("playlist_sync.enrich.query_gemini_batch", _raise)
 
-    with pytest.raises(GeminiError):
-        enrich_track(db, track, session=_no_mb_session())
+    status = enrich_track(db, track, session=_no_mb_session())
 
-    assert db.get_track(tid)["enrichment_status"] == "pending"
+    assert status == "fallback_only"
+    assert db.get_track(tid)["enrichment_status"] == "fallback_only"
 
 
 def test_enrich_track_disabled_gemini_ignores_key(
@@ -532,8 +532,8 @@ def test_enrich_tracks_batch_isolates_prep_errors_from_other_tracks(
     tracks = [db.get_track(bad_id), db.get_track(good_id)]
     statuses = enrich_tracks_batch(db, tracks, session=session)
 
-    assert statuses[bad_id] == "error"
-    assert db.get_track(bad_id)["enrichment_status"] == "pending"
+    assert statuses[bad_id] == "fallback_only"
+    assert db.get_track(bad_id)["enrichment_status"] == "fallback_only"
     assert statuses[good_id] == "fallback_only"
     assert db.get_track(good_id)["enrichment_status"] == "fallback_only"
 

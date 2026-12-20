@@ -309,22 +309,22 @@ Run this from the project directory; `--extra dev` ensures pytest is installed.
 
 ## How Metadata Enrichment Works
 
-Locked tracks are always skipped so curated metadata is preserved. For unlocked tracks, enrichment follows a simple tiered flow:
+Locked tracks are always skipped so curated metadata is preserved. For unlocked tracks, enrichment follows a simple tiered flow (if any tier fails or errors, a warning is logged and enrichment moves on to the next tier):
 
 ```text
 YouTube metadata / existing MP3 tags
   -> clean title & artist
   -> MusicBrainz search (+ Cover Art Archive)
-       ├── High confidence   -> apply tags automatically
-       ├── Uncertain         -> queue for user reivew via `playlist-sync review`
-       └── No confident hit  -> optional AcoustID audio fingerprint
-                                  (requires `fpcalc`, `fingerprint` extra, & API key)
-                                  └── still unresolved -> optional Gemini fallback (queued for review)
-                                                       -> otherwise keep safe fallback tags
+       ├── High confidence        -> apply tags automatically
+       ├── Uncertain              -> queue for user review via `playlist-sync review`
+       └── No hit / error         -> optional AcoustID audio fingerprint
+                                       (requires `fpcalc`, `fingerprint` extra, & API key)
+                                       └── still unresolved / error -> optional Gemini fallback (queued for review)
+                                                                    -> otherwise / on error keep safe fallback tags
 ```
 
 - **Cover art priority** (same on every path): keep existing embedded art -> Cover Art Archive release cover -> cropped square YouTube thumbnail -> skip if none.
-- **MusicBrainz 503 / rate limits:** By default, each search makes one attempt and leaves the track pending on a 503. Run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database). To retry tracks previously marked fallback-only, run `playlist-sync enrich --recheck-fallbacks`.
+- **MusicBrainz 503 / rate limits:** By default, each search makes one attempt; on a 503 (or any other tier failure), a warning is logged and enrichment continues to the next tier (AcoustID / Gemini / safe fallback). Run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database). To retry tracks previously marked fallback-only, run `playlist-sync enrich --recheck-fallbacks`.
 
 ### Optional Gemini fallback enrichment
 
