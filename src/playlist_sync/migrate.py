@@ -1,4 +1,4 @@
-"""One-time migration from legacy metadata.json + numbered MP3s to SQLite + Playlist.m3u8."""
+"""One-time migration from legacy metadata.json + numbered MP3s to SQLite + MasterPlaylist.m3u8."""
 
 from __future__ import annotations
 

@@ -89,7 +89,7 @@ def build_m3u8_content(
 
 
 def write_m3u8(db: LibraryDB, dest_path: Optional[Path] = None) -> Path:
-    """Atomically write Playlist.m3u8 (oldest-first 1..N) in UTF-8 with LF endings."""
+    """Atomically write MasterPlaylist.m3u8 (oldest-first 1..N) in UTF-8 with LF endings."""
     target = dest_path or (db.library_path / PLAYLIST_FILENAME)
     tracks = db.list_tracks(statuses=("active", "orphaned"))
     content = build_m3u8_content(tracks)

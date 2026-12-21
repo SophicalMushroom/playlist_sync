@@ -3,7 +3,7 @@ name: playlist-sync-metadata
 description: >-
   Safely update MP3 ID3 metadata (genres, title, artist, album, year) in a
   playlist_sync library while keeping .playlist_sync.db, MP3 tags, and
-  Playlist.m3u8 in 1:1 sync.
+  MasterPlaylist.m3u8 in 1:1 sync.
 ---
 
 # Updating `playlist_sync` Metadata
@@ -28,10 +28,10 @@ Follow this procedure when bulk-updating or fixing MP3 metadata in a `playlist_s
 - Update `enrichment_provenance` JSON (`fields["genres"] = ["manual"]`, etc.) and set `enrichment_source = 'manual'` when replacing wrong auto-matched metadata.
 - Set `tags_locked = 1` only if you want to prevent future `playlist-sync enrich` / `sync` runs from overwriting those tracks.
 
-## 5. Regenerate `Playlist.m3u8` (when `title`, `artist`, or `duration_sec` changes)
+## 5. Regenerate `MasterPlaylist.m3u8` (when `title`, `artist`, or `duration_sec` changes)
 - Call `write_m3u8(db)` from `src/playlist_sync/playlist.py` (it atomically writes `#EXTINF:{duration},{artist} - {title}` and relative forward-slash filenames for `active` and `orphaned` tracks).
-- Skip this step if you only changed `genres`, `album`, `release_year`, or `tags_locked`, since `Playlist.m3u8` does not store them.
+- Skip this step if you only changed `genres`, `album`, `release_year`, or `tags_locked`, since `MasterPlaylist.m3u8` does not store them.
 
 ## 6. Verify 1:1 consistency
 - Re-read every modified MP3 with `read_mp3_info()` and confirm zero mismatches against `.playlist_sync.db`.
-- If `Playlist.m3u8` was regenerated, compare its contents against `build_m3u8_content(db.list_tracks(statuses=("active", "orphaned")))` to confirm an exact match.
+- If `MasterPlaylist.m3u8` was regenerated, compare its contents against `build_m3u8_content(db.list_tracks(statuses=("active", "orphaned")))` to confirm an exact match.

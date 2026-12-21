@@ -75,7 +75,7 @@ def test_export_numbered_two_phase_rename_avoids_collision(
     assert (usb / "00001 - New First.mp3").exists()
     assert (usb / "00002 - Song A.mp3").exists()
     assert (usb / "00003 - Song B.mp3").exists()
-    m3u_lines = (usb / "Playlist.m3u8").read_text(encoding="utf-8").splitlines()
+    m3u_lines = (usb / "MasterPlaylist.m3u8").read_text(encoding="utf-8").splitlines()
     assert [l for l in m3u_lines if not l.startswith("#")] == [
         "00001 - New First.mp3",
         "00002 - Song A.mp3",

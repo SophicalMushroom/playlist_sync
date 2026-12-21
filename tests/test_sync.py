@@ -73,8 +73,8 @@ def test_sync_handles_explorer_drops_deletions_and_self_healed_rename(
     assert yt2_row["status"] == "removed"
     assert not (lib_dir / "Deleted Song.mp3").exists()
 
-    # Check Playlist.m3u8 ordering: yt1, yt3, Z Drop First, A Drop Second
-    m3u_lines = (lib_dir / "Playlist.m3u8").read_text(encoding="utf-8").splitlines()
+    # Check MasterPlaylist.m3u8 ordering: yt1, yt3, Z Drop First, A Drop Second
+    m3u_lines = (lib_dir / "MasterPlaylist.m3u8").read_text(encoding="utf-8").splitlines()
     paths = [l for l in m3u_lines if not l.startswith("#")]
     assert paths == [
         "Clean Name.mp3",

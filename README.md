@@ -1,6 +1,6 @@
 # playlist-sync
 
-CLI tool that keeps a local MP3 master library in sync with a YouTube playlist—plus local-only and YouTube-removed tracks—using SQLite, an oldest-first `Playlist.m3u8` file, confidence-scored ID3 tagging, and Syncthing-friendly mirroring to Android.
+CLI tool that keeps a local MP3 master library in sync with a YouTube playlist—plus local-only and YouTube-removed tracks—using SQLite, an oldest-first `MasterPlaylist.m3u8` file, confidence-scored ID3 tagging, and Syncthing-friendly mirroring to Android.
 
 ---
 
@@ -25,7 +25,7 @@ playlist-sync --library "D:/Music/SongsB" sync
 ```
 
 What `sync` does automatically:
-- **New YouTube songs:** Downloads as `.mp3` keeping the downloaded title as the filename (only unsafe filesystem characters removed), embeds `TXXX:youtube_id`, enriches ID3 metadata (`Title`, `Artist`, `Album`, multiple `Genre` values, square-cropped cover art), and updates `Playlist.m3u8`.
+- **New YouTube songs:** Downloads as `.mp3` keeping the downloaded title as the filename (only unsafe filesystem characters removed), embeds `TXXX:youtube_id`, enriches ID3 metadata (`Title`, `Artist`, `Album`, multiple `Genre` values, square-cropped cover art), and updates `MasterPlaylist.m3u8`.
 - **Files dropped directly into `Songs/`:** Adopts any untracked `.mp3` files as `manual` tracks (ordered by modified time at the end) and enriches their ID3 tags.
 - **Files deleted from `Songs/`:** Marks them `removed` in SQLite so future syncs **never re-download** them.
 - **Videos deleted/privated on YouTube:** Marks them `orphaned` while keeping the MP3, tags, and playlist position intact (and automatically reactivates them if restored later).
@@ -84,7 +84,7 @@ playlist-sync add "C:/Downloads/Intro.mp3" --at 1
 
 ### 5. Reorder songs (without renaming any files)
 
-Because order lives in SQLite and `Playlist.m3u8`, moving songs is instantaneous and never renames MP3 files on disk:
+Because order lives in SQLite and `MasterPlaylist.m3u8`, moving songs is instantaneous and never renames MP3 files on disk:
 
 ```bash
 # Move a manual/orphaned song after another track
@@ -136,11 +136,11 @@ playlist-sync sync
 
 ### 8. Sync PC → Android with Syncthing (Windows or Linux)
 
-`playlist-sync` automatically maintains `.stignore` inside your library folder so `.playlist_sync.db`, `.playlist_sync.log`, and temp download files stay on your PC while your MP3s and `Playlist.m3u8` sync cleanly to Android:
+`playlist-sync` automatically maintains `.stignore` inside your library folder so `.playlist_sync.db`, `.playlist_sync.log`, and temp download files stay on your PC while your MP3s and `MasterPlaylist.m3u8` sync cleanly to Android:
 
 1. **Desktop (Windows or Linux):** Share `Songs/` in Syncthing with Folder Type set to **Send Only**.
 2. **Android phone:** Accept the folder into `/storage/emulated/0/Music/Songs` with Folder Type set to **Receive Only**.
-3. **Android player:** Open `Playlist.m3u8` in a player that reads UTF-8 M3U8 playlists with relative paths (such as Musicolet, Poweramp, Symfonium, or VLC).
+3. **Android player:** Open `MasterPlaylist.m3u8` in a player that reads UTF-8 M3U8 playlists with relative paths (such as Musicolet, Poweramp, Symfonium, or VLC).
 
 ---
 
@@ -227,7 +227,7 @@ uv installs Python packages only; install FFmpeg, Deno, and (if needed) Chromapr
 playlist-sync migrate --legacy-metadata metadata.json --dry-run
 
 # 2. Migrate to SQLite, remove '00001 - ' prefixes, import existing ID3 genres,
-#    embed TXXX:youtube_id, create Playlist.m3u8 & .stignore
+#    embed TXXX:youtube_id, create MasterPlaylist.m3u8 & .stignore
 playlist-sync migrate --legacy-metadata metadata.json
 
 # 3. Verify everything matches 1:1
@@ -258,7 +258,7 @@ playlist-sync --library ~/Music/Songs config --set-default
 playlist-sync doctor
 ```
 
-Because SQLite stores relative paths and `Playlist.m3u8` uses `/` separators, everything works identically on Linux.
+Because SQLite stores relative paths and `MasterPlaylist.m3u8` uses `/` separators, everything works identically on Linux.
 
 ### Database schema updates
 
@@ -271,7 +271,7 @@ Opening a library (any command) automatically applies any pending SQLite schema 
 ### Export to a USB drive or external folder
 
 ```bash
-# Mirror MP3s and Playlist.m3u8 to a USB drive (preview first)
+# Mirror MP3s and MasterPlaylist.m3u8 to a USB drive (preview first)
 playlist-sync export "E:/Music" --dry-run
 playlist-sync export "E:/Music"
 

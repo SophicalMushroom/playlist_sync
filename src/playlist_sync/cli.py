@@ -505,7 +505,7 @@ def migrate(
         False, "--dry-run", help="Preview migration changes without touching files."
     ),
 ) -> None:
-    """Migrate a legacy metadata.json + numbered MP3 library to SQLite and Playlist.m3u8."""
+    """Migrate a legacy metadata.json + numbered MP3 library to SQLite and MasterPlaylist.m3u8."""
     lib_override = library or (ctx.obj or {}).get("library")
     try:
         plan = prepare_migration_plan(
@@ -565,10 +565,10 @@ def sync(
         False, "--force-review", help="Send all enriched tracks to review instead of auto-tagging or fallback-only."
     ),
     skip_youtube: bool = typer.Option(
-        False, "--skip-youtube", help="Only reconcile local disk drops/deletes and regenerate Playlist.m3u8."
+        False, "--skip-youtube", help="Only reconcile local disk drops/deletes and regenerate MasterPlaylist.m3u8."
     ),
 ) -> None:
-    """Sync local Explorer drops/deletes and YouTube playlist updates into SQLite and Playlist.m3u8."""
+    """Sync local Explorer drops/deletes and YouTube playlist updates into SQLite and MasterPlaylist.m3u8."""
     with _open_db(ctx) as db:
         if not skip_youtube:
             console.print("Fetching playlist from YouTube…")
@@ -617,7 +617,7 @@ def sync(
                 console.print(f"  [yellow]![/yellow] '{yt_t}' looks similar to orphaned '{old_t}'")
 
         if not plan.has_changes:
-            # Keep Playlist.m3u8 in sync with YouTube order even if track set didn't change
+            # Keep MasterPlaylist.m3u8 in sync with YouTube order even if track set didn't change
             if not dry_run:
                 from playlist_sync.sync import _apply_playlist_ordering
                 if plan.playlist_entries:
@@ -1297,7 +1297,7 @@ def move(
     top: bool = typer.Option(False, "--top", help="Move to position 1 (oldest)."),
     bottom: bool = typer.Option(False, "--bottom", help="Move to the end (newest)."),
 ) -> None:
-    """Reorder a track in SQLite and Playlist.m3u8 without renaming files."""
+    """Reorder a track in SQLite and MasterPlaylist.m3u8 without renaming files."""
     modes = sum(x is not None for x in (to, after, before)) + int(top) + int(bottom)
     if modes != 1:
         console.print("[red]Specify exactly one target: --to, --after, --before, --top, or --bottom.[/red]")
@@ -1308,7 +1308,7 @@ def move(
         if target["source"] == "youtube" and target["status"] == "active":
             console.print(
                 "[yellow]Note:[/yellow] This is an active YouTube track. Reordering it locally "
-                "updates Playlist.m3u8 now, though YouTube playlist order wins on the next sync."
+                "updates MasterPlaylist.m3u8 now, though YouTube playlist order wins on the next sync."
             )
 
         live = db.list_tracks(statuses=("active", "orphaned"))
@@ -1677,7 +1677,7 @@ def export(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview export actions without writing."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
 ) -> None:
-    """Mirror the library and Playlist.m3u8 to an external folder or USB stick."""
+    """Mirror the library and MasterPlaylist.m3u8 to an external folder or USB stick."""
     with _open_db(ctx) as db:
         dest = target_dir.expanduser().resolve()
         try:

@@ -194,7 +194,7 @@ def execute_export_plan(target_dir: Path, plan: ExportPlan) -> None:
         dest = target_dir / target_name
         shutil.copy2(src_path, dest)
 
-    # 4. Write Playlist.m3u8 and manifest atomically
+    # 4. Write MasterPlaylist.m3u8 and manifest atomically
     m3u_path = target_dir / PLAYLIST_FILENAME
     m3u_tmp = m3u_path.with_suffix(".m3u8.tmp")
     m3u_tmp.write_bytes(plan.m3u8_content.encode("utf-8"))

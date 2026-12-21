@@ -9,7 +9,7 @@ Overhaul `playlist_sync` into a cross-platform (Windows & Linux) Typer CLI backe
 | Area | New Design | Replaces / Fixes |
 |---|---|---|
 | **State storage** | SQLite DB (`.playlist_sync.db` inside library root, `DELETE` journal mode, excluded from Syncthing via `.stignore`) + backup `TXXX:youtube_id` ID3 tag on every MP3 | [metadata.json](file:///c:/Users/ditta/Documents/playlist_sync/metadata.json) in code repo; non-atomic JSON writes in [metadata.py](file:///c:/Users/ditta/Documents/playlist_sync/metadata.py#L76-L78) |
-| **Ordering & filenames** | Flat `Songs/` folder (`.mp3` only) preserving downloaded/original filenames (only problematic/special filesystem characters removed; no `00001 - ` prefixes); oldest-first `Playlist.m3u8` (`1 → N`) generated from SQLite `position` | Cascading renames in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L120-L140); broken orphaned-song placement in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L105-L106) |
+| **Ordering & filenames** | Flat `Songs/` folder (`.mp3` only) preserving downloaded/original filenames (only problematic/special filesystem characters removed; no `00001 - ` prefixes); oldest-first `MasterPlaylist.m3u8` (`1 → N`) generated from SQLite `position` | Cascading renames in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L120-L140); broken orphaned-song placement in [sync.py](file:///c:/Users/ditta/Documents/playlist_sync/sync.py#L105-L106) |
 | **Phone & USB sync** | **Syncthing** (`Send Only` desktop → `Receive Only` Android) + simplified `export <dir> [--numbered]` for USB drives | Complex [device.py](file:///c:/Users/ditta/Documents/playlist_sync/device.py) registry + Windows rename-collision bug ([device.py](file:///c:/Users/ditta/Documents/playlist_sync/device.py#L81-L90)) |
 | **CLI framework** | **Typer + Rich** with neat formatted output/tables and clear, readable logging (`--verbose` + `.playlist_sync.log`), discoverable from any working directory (`--library`, env var, `cwd`, or saved default library pointer) | [cli.py](file:///c:/Users/ditta/Documents/playlist_sync/cli.py) Click CLI locked to `cwd` |
 | **Metadata enrichment** | Tiered pipeline (YouTube JSON / optional AcoustID → clean/parse → MusicBrainz + Cover Art Archive) with confidence thresholds, YouTube-first genre collection plus distinct genres from accepted MusicBrainz matches, `review` queue (with automatic user notifications when review is needed), square-cropped thumbnail fallback, and locked user tags | Untagged MP3s (currently only `TSSE` encoder tag) |
@@ -34,7 +34,7 @@ playlist_sync/
 │   ├── cleaning.py     # Filename cleaning, noise stripping, Artist/Title/feat. parsing
 │   ├── tagging.py      # mutagen ID3 read/write + Pillow 1:1 thumbnail cropping
 │   ├── enrich.py       # Tiered enrichment pipeline & MusicBrainz/AcoustID scoring
-│   ├── playlist.py     # Playlist.m3u8 generator
+│   ├── playlist.py     # MasterPlaylist.m3u8 generator
 │   ├── sync.py         # Disk ↔ YouTube ↔ SQLite reconciliation engine
 │   ├── export.py       # Simplified local/USB folder mirror (--numbered optional)
 │   └── migrate.py      # One-time migration from legacy metadata.json + 00001 files
@@ -152,10 +152,10 @@ flowchart TD
    - **Restored video:** Previously `orphaned` tracks whose `youtube_id` reappears flip back to `status = 'active'` in place **without** re-downloading or overwriting tags.
    - **Re-upload warning:** Before downloading a new `youtube_id`, check title + duration against `orphaned` tracks and warn if a likely replacement already exists locally.
    - **Incremental downloads:** Fetch single-video metadata JSON (`--dump-json`), download audio into a temporary staging folder inside `.playlist_sync_tmp/` (auto-cleaned on error/Ctrl+C), run enrichment + ID3 tagging, move into `Songs/`, and **commit to SQLite after each song** so crashes or Ctrl+C never lose completed downloads.
-5. **Recompute positions & write `Playlist.m3u8` (`playlist.py`):**
+5. **Recompute positions & write `MasterPlaylist.m3u8` (`playlist.py`):**
    - Order active `youtube` tracks by YouTube playlist order (bottom/oldest → top/newest).
    - Re-insert `manual` and `orphaned` tracks behind their `anchor_youtube_id` (preserving relative order for tracks sharing an anchor).
-   - Atomically write `Songs/Playlist.m3u8` (`#EXTM3U`, `#EXTINF:<int_dur>,<Artist - Title or Title>`, relative `/` paths, UTF-8 without BOM, LF line endings).
+   - Atomically write `Songs/MasterPlaylist.m3u8` (`#EXTM3U`, `#EXTINF:<int_dur>,<Artist - Title or Title>`, relative `/` paths, UTF-8 without BOM, LF line endings).
 
 ---
 
@@ -166,7 +166,7 @@ Every command works from any directory (resolves via `--library`, `PLAYLIST_SYNC
 | Command | Purpose |
 |---|---|
 | `init --playlist-url URL --library PATH` | Create new DB + `.stignore` and run initial download/sync |
-| `migrate --legacy-metadata PATH [--dry-run]` | One-time migration from [metadata.json](file:///c:/Users/ditta/Documents/playlist_sync/metadata.json) + `00001 - ` files into SQLite, unprefixed filenames, `TXXX:youtube_id` tags, `.stignore`, and `Playlist.m3u8` |
+| `migrate --legacy-metadata PATH [--dry-run]` | One-time migration from [metadata.json](file:///c:/Users/ditta/Documents/playlist_sync/metadata.json) + `00001 - ` files into SQLite, unprefixed filenames, `TXXX:youtube_id` tags, `.stignore`, and `MasterPlaylist.m3u8` |
 | `sync [--dry-run] [--yes]` | Full single-pass sync: disk drops/deletes, YouTube updates, downloads, auto-enrichment, `.m3u8` update, review notice |
 | `enrich [--limit N] [--only-untagged]` | Resumable batch enrichment for existing/untagged tracks (Ctrl+C safe), notifying if any tracks enter `pending_review` |
 | `review` | Interactive Rich prompt to accept, reject, or manually edit `pending_review` MusicBrainz matches |
@@ -199,7 +199,7 @@ Rewrite `README.md` with clear, scannable sections ordered by **most common use 
    - Writes `Songs/.playlist_sync.db` (storing `anchor_youtube_id` for all 20 manual tracks based on their current positions)
    - Strips `00001 - ` prefixes from the 715 MP3s (two-phase/collision-safe rename, keeping original filenames intact)
    - Embeds `TXXX:youtube_id` and `TXXX:source` on all 715 files + reads `mutagen` duration and existing ID3 genres into SQLite
-   - Creates `Songs/.stignore` (ignoring `.playlist_sync.db*`, `.playlist_sync.log*`, and `.playlist_sync_tmp/`) and `Songs/Playlist.m3u8`
+   - Creates `Songs/.stignore` (ignoring `.playlist_sync.db*`, `.playlist_sync.log*`, and `.playlist_sync_tmp/`) and `Songs/MasterPlaylist.m3u8`
 4. Run `playlist-sync doctor` to verify all 715 files and `.m3u8` entries match 1:1.
 5. Run `playlist-sync enrich --limit 100` in batches at your convenience to populate `Artist`, `Title`, `Album`, genres, and `Cover Art`, followed by `playlist-sync review` for any flagged uncertain matches.
 6. Point Syncthing at `C:\Users\ditta\Documents\Songs` (**Send Only**) → Android Music folder (**Receive Only**).

@@ -89,7 +89,7 @@ def test_cli_init_add_move_tag_list_remove_restore_doctor(
     # Move Beta Track to position 1
     res = runner.invoke(app, ["move", "Beta", "--top"])
     assert res.exit_code == 0, res.output
-    m3u = (lib / "Playlist.m3u8").read_text(encoding="utf-8")
+    m3u = (lib / "MasterPlaylist.m3u8").read_text(encoding="utf-8")
     assert m3u.splitlines()[2] == "Beta Track.mp3"
 
     # Tag Alpha Track manually and verify it stays locked

@@ -13,7 +13,7 @@ import typer
 from rich.logging import RichHandler
 
 DB_FILENAME = ".playlist_sync.db"
-PLAYLIST_FILENAME = "Playlist.m3u8"
+PLAYLIST_FILENAME = "MasterPlaylist.m3u8"
 LOG_FILENAME = ".playlist_sync.log"
 STIGNORE_FILENAME = ".stignore"
 TEMP_DIRNAME = ".playlist_sync_tmp"
