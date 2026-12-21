@@ -938,7 +938,7 @@ def test_cli_review_manual_edit_option_updates_and_preserves_year(
                 ],
             )
 
-    prompts = "e\nHydrology (Original Mix)\nGlenn Morrison\nHydrology EP\nProgressive House\n"
+    prompts = "e\nHydrology (Original Mix)\nGlenn Morrison\nHydrology EP\nProgressive House\n\n"
     res = runner.invoke(app, ["review"], input=prompts)
     assert res.exit_code == 0, res.output
     with LibraryDB.open(lib) as db:
@@ -949,6 +949,58 @@ def test_cli_review_manual_edit_option_updates_and_preserves_year(
         assert t["release_year"] == 2007
         assert t["tags_locked"] == 1
     assert read_mp3_info(lib / "Hydrology.mp3")["release_year"] == 2007
+
+
+def test_cli_review_manual_edit_option_updates_year(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLREVEY", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Hydrology.mp3")
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id="yt_hyd_y",
+                file_path="Hydrology.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Hydrology",
+                artist="Glenn Morrison",
+                release_year=2007,
+                enrichment_status="pending_review",
+                enrichment_confidence=0.8,
+            )
+            db.replace_pending_candidates(
+                tid,
+                [
+                    {
+                        "provider": "musicbrainz",
+                        "mb_recording_id": "rec-hy",
+                        "mb_release_id": None,
+                        "candidate_title": "Hydrology",
+                        "candidate_artist": "Glenn Morrison",
+                        "candidate_album": None,
+                        "candidate_genres": [],
+                        "candidate_year": 2007,
+                        "candidate_duration_sec": None,
+                        "cover_art_url": None,
+                        "score": 0.8,
+                    }
+                ],
+            )
+
+    prompts = "e\nHydrology (Original Mix)\nGlenn Morrison\nHydrology EP\nProgressive House\n2008\n"
+    res = runner.invoke(app, ["review"], input=prompts)
+    assert res.exit_code == 0, res.output
+    with LibraryDB.open(lib) as db:
+        t = db.get_track(tid)
+        assert t["release_year"] == 2008
+        assert t["tags_locked"] == 1
+    assert read_mp3_info(lib / "Hydrology.mp3")["release_year"] == 2008
 
 
 

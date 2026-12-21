@@ -929,7 +929,7 @@ def review(ctx: typer.Context) -> None:
                 console.print("[green]Accepted and locked.[/green]\n")
 
             elif choice == "e":
-                edited = _prompt_manual_edit_fields(track, include_year=False)
+                edited = _prompt_manual_edit_fields(track, include_year=True)
                 _apply_manual_tag_update(
                     db,
                     track,
@@ -938,6 +938,8 @@ def review(ctx: typer.Context) -> None:
                     artist=edited["artist"],
                     album=edited["album"],
                     genres=edited["genres"],
+                    release_year=edited["year"],
+                    year_set=True,
                     lock=True,
                     reject_pending=True,
                 )
