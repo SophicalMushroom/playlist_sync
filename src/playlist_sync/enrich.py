@@ -835,6 +835,8 @@ def _summarize_error_reasons(errors: list[str]) -> list[str]:
                 tok = "mb:error"
         elif "gemini skipped" in low and "circuit breaker" in low:
             tok = "gemini:breaker"
+        elif "gemini returned not_found" in low:
+            tok = "gemini:not_found"
         elif "gemini returned no usable result" in low:
             tok = "gemini:empty"
         elif low.startswith("gemini:"):
@@ -1877,15 +1879,18 @@ def finalize_enrichment_contexts(
         tid = ctx.track["id"]
         gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
         gem_error: Optional[str] = None
-        if gemini_enabled and gem_result is None:
-            if ctx.item_id in failed_item_ids and batch_error_summary:
-                gem_error = batch_error_summary
-            else:
-                gem_error = "Gemini returned no usable result"
-            logger.warning(
-                "Gemini returned no usable result for track #%s; continuing to next tier",
-                tid,
-            )
+        if gemini_enabled:
+            if gem_result is None:
+                if ctx.item_id in failed_item_ids and batch_error_summary:
+                    gem_error = batch_error_summary
+                else:
+                    gem_error = "Gemini returned no usable result"
+                logger.warning(
+                    "Gemini returned no usable result for track #%s; continuing to next tier",
+                    tid,
+                )
+            elif gem_result.match_status != "match" and ctx.provider_errors:
+                gem_error = "Gemini returned not_found"
         status = _finalize_resolution(
             db, ctx, gem_result, model, gemini_error=gem_error, session=session
         )
