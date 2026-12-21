@@ -1760,4 +1760,94 @@ def test_backfill_missing_cover_art_preserves_locked_tags_and_uses_mb_then_youtu
     assert yt_row["enrichment_provenance"]["fields"]["cover"] == "youtube"
 
 
+def test_force_review_sends_auto_and_fallback_tracks_to_pending_review(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    make_mp3(lib_dir / "Artist - Perfect Song.mp3", frames=120)
+    make_mp3(lib_dir / "Totally Unknown Song.mp3", frames=120)
+    with db.transaction():
+        tid_auto = db.insert_track(
+            youtube_id=None,
+            file_path="Artist - Perfect Song.mp3",
+            source="manual",
+            status="active",
+            position=1,
+            title="Perfect Song",
+            artist="Artist",
+        )
+        tid_miss = db.insert_track(
+            youtube_id=None,
+            file_path="Totally Unknown Song.mp3",
+            source="manual",
+            status="active",
+            position=2,
+            title="Totally Unknown Song",
+        )
+
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        if "Perfect" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "recordings": [
+                        {
+                            "id": "rec-perf-1",
+                            "title": "Perfect Song",
+                            "length": 3100,
+                            "artist-credit": [{"artist": {"name": "Artist"}}],
+                            "releases": [
+                                {
+                                    "id": "rel-perf-1",
+                                    "title": "Perfect Album",
+                                    "status": "Official",
+                                    "date": "2022-01-01",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if "musicbrainz.org" in url:
+            return MagicMock(status_code=200, json=lambda: {"recordings": []})
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+
+    tracks = [db.get_track(tid_auto), db.get_track(tid_miss)]
+    statuses = enrich_tracks_batch(
+        db, tracks, session=sess, use_gemini=False, force_review=True
+    )
+
+    assert statuses == {tid_auto: "pending_review", tid_miss: "pending_review"}
+    assert db.get_track(tid_auto)["enrichment_status"] == "pending_review"
+    assert db.get_track(tid_miss)["enrichment_status"] == "pending_review"
+
+    reviews = {r["id"]: r["candidates"] for r in db.get_pending_reviews()}
+    assert len(reviews[tid_auto]) == 1
+    assert reviews[tid_auto][0]["candidate_title"] == "Perfect Song"
+    assert reviews[tid_miss] == []
+
+
+def test_enrich_track_force_review_offline_sends_to_review(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    make_mp3(lib_dir / "Offline Track.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id=None,
+            file_path="Offline Track.mp3",
+            source="manual",
+            status="active",
+            position=1,
+            title="Offline Track",
+        )
+
+    status = enrich_track(db, db.get_track(tid), offline=True, force_review=True)
+    assert status == "pending_review"
+    assert db.get_track(tid)["enrichment_status"] == "pending_review"
+
+
+
 

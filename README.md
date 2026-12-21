@@ -369,6 +369,10 @@ playlist-sync enrich --offline          # alias: --fallback-only
 # Also re-check tracks previously marked fallback_only
 playlist-sync enrich --recheck-fallbacks
 
+# Send all enriched tracks to review instead of auto-tagging or fallback-only/retry
+# (also supported on `init`, `sync`, and `add`)
+playlist-sync enrich --force-review
+
 # Backfill missing cover art (APIC) on existing MP3s without changing text tags or lock state
 playlist-sync enrich --missing-art
 

@@ -1082,5 +1082,68 @@ def test_cli_enrich_missing_art_backfills_only_missing_and_validates_flags(
     assert "already have cover art" in res_again.output
 
 
+def test_cli_enrich_force_review_flag(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLFR", "--library", str(lib), "--no-download"],
+    )
+    make_mp3(lib / "Artist - Exact Hit.mp3")
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid = db.insert_track(
+                youtube_id=None,
+                file_path="Artist - Exact Hit.mp3",
+                source="manual",
+                status="active",
+                position=1,
+                title="Exact Hit",
+                artist="Artist",
+            )
+
+    res_bad = runner.invoke(app, ["enrich", "--missing-art", "--force-review"])
+    assert res_bad.exit_code == 1
+
+    mb_resp = MagicMock(
+        status_code=200,
+        json=lambda: {
+            "recordings": [
+                {
+                    "id": "rec-fr-1",
+                    "title": "Exact Hit",
+                    "artist-credit": [{"artist": {"name": "Artist"}}],
+                    "releases": [
+                        {
+                            "id": "rel-fr-1",
+                            "title": "Exact Album",
+                            "status": "Official",
+                            "date": "2021-01-01",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    sess = MagicMock()
+    sess.get.side_effect = lambda url, **_kw: mb_resp if "musicbrainz.org" in url else MagicMock(status_code=404, content=b"")
+
+    with patch("playlist_sync.enrich.requests.Session", return_value=sess), patch(
+        "playlist_sync.enrich._mb_limiter.wait"
+    ):
+        res = runner.invoke(app, ["enrich", "--no-gemini", "--force-review"])
+
+    assert res.exit_code == 0, res.output
+    assert "1 pending review" in res.output
+    with LibraryDB.open(lib) as db:
+        row = db.get_track(tid)
+        assert row["enrichment_status"] == "pending_review"
+        reviews = db.get_pending_reviews()
+        assert len(reviews) == 1
+        assert reviews[0]["candidates"][0]["candidate_title"] == "Exact Hit"
+
+
+
 
 

@@ -442,6 +442,9 @@ def init(
     no_gemini: bool = typer.Option(
         False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
     ),
+    force_review: bool = typer.Option(
+        False, "--force-review", help="Send all enriched tracks to review instead of auto-tagging or fallback-only."
+    ),
 ) -> None:
     """Initialize a new master library and perform the initial playlist sync."""
     lib_arg = library or (ctx.obj or {}).get("library")
@@ -475,6 +478,7 @@ def init(
                 plan,
                 enrich_new=not no_enrich,
                 use_gemini=not no_gemini,
+                force_review=force_review,
                 progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] {t}"),
             )
         except AcoustIDSetupError as exc:
@@ -557,6 +561,9 @@ def sync(
     no_gemini: bool = typer.Option(
         False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
     ),
+    force_review: bool = typer.Option(
+        False, "--force-review", help="Send all enriched tracks to review instead of auto-tagging or fallback-only."
+    ),
     skip_youtube: bool = typer.Option(
         False, "--skip-youtube", help="Only reconcile local disk drops/deletes and regenerate Playlist.m3u8."
     ),
@@ -636,6 +643,7 @@ def sync(
                 plan,
                 enrich_new=not no_enrich,
                 use_gemini=not no_gemini,
+                force_review=force_review,
                 progress_cb=lambda i, n, t: console.print(f"  [cyan][{i}/{n}][/cyan] Downloading: {t}"),
             )
         except AcoustIDSetupError as exc:
@@ -774,6 +782,10 @@ def enrich(
         False, "--no-musicbrainz",
         help="With --missing-art, skip MusicBrainz Cover Art Archive and fetch YouTube thumbnails directly.",
     ),
+    force_review: bool = typer.Option(
+        False, "--force-review",
+        help="Send all enriched tracks to review instead of auto-tagging or fallback-only.",
+    ),
 ) -> None:
     """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks.
 
@@ -784,6 +796,9 @@ def enrich(
         raise typer.Exit(code=1)
     if missing_art and offline:
         console.print("[red]Error:[/red] --missing-art requires network access and cannot be combined with --offline.")
+        raise typer.Exit(code=1)
+    if missing_art and force_review:
+        console.print("[red]Error:[/red] --force-review cannot be combined with --missing-art.")
         raise typer.Exit(code=1)
 
     with _open_db(ctx) as db:
@@ -830,6 +845,7 @@ def enrich(
                 fetch_yt_if_missing=fetch_youtube,
                 use_gemini=not no_gemini,
                 offline=offline,
+                force_review=force_review,
                 progress_cb=_progress,
                 phase_cb=_phase,
             )
@@ -1152,6 +1168,9 @@ def add(
     no_gemini: bool = typer.Option(
         False, "--no-gemini", help="Disable Gemini fallback enrichment for this run, even if a key is configured."
     ),
+    force_review: bool = typer.Option(
+        False, "--force-review", help="Send all enriched tracks to review instead of auto-tagging or fallback-only."
+    ),
 ) -> None:
     """Add one or more local MP3 files into the master library."""
     with _open_db(ctx) as db:
@@ -1253,6 +1272,7 @@ def add(
                     db,
                     rows,
                     use_gemini=not no_gemini,
+                    force_review=force_review,
                     progress_cb=_progress,
                     phase_cb=_phase,
                 )

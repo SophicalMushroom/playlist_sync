@@ -1669,6 +1669,7 @@ def _finalize_resolution(
     *,
     gemini_error: Optional[str] = None,
     session: Optional[requests.Session] = None,
+    force_review: bool = False,
 ) -> str:
     """Resolve tier 4 for a below-auto-threshold track once any Gemini result is known.
 
@@ -1679,6 +1680,8 @@ def _finalize_resolution(
     When Gemini says not_found (or is disabled), fall back to any reviewable catalog
     candidate, else write safe fallback tags — marked ``fallback_retry`` if any enabled
     provider errored, or ``fallback_only`` if all enabled providers returned a clean miss.
+    When *force_review* is True, even below-threshold and no-match tracks are sent to
+    ``pending_review``.
     """
     if gem_result is not None and gem_result.match_status == "match":
         if _is_unenriched_acoustid_best(ctx) and ctx.best_score >= ctx.review_threshold:
@@ -1702,9 +1705,13 @@ def _finalize_resolution(
             db, ctx, candidates_for_review, confidence=gemini_candidate["score"], session=session
         )
 
-    if ctx.best is not None and ctx.best_score >= ctx.review_threshold:
+    if (ctx.best is not None and ctx.best_score >= ctx.review_threshold) or force_review:
         return _finalize_review(
-            db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
+            db,
+            ctx,
+            ctx.candidates[:3],
+            confidence=ctx.best_score if ctx.best else None,
+            session=session,
         )
 
     errors = list(ctx.provider_errors)
@@ -1766,6 +1773,7 @@ def enrich_track(
     use_gemini: bool = True,
     gemini_session: Optional[requests.Session] = None,
     offline: bool = False,
+    force_review: bool = False,
 ) -> str:
     """Run the tiered metadata enrichment pipeline for one track.
 
@@ -1774,6 +1782,8 @@ def enrich_track(
 
     Transient provider errors still apply conservative fallback tags immediately while
     marking the track ``fallback_retry`` so future ``enrich`` runs retry it automatically.
+    When *force_review* is True, every unlocked track is queued for ``pending_review``
+    instead of being auto-tagged or marked fallback-only/retry.
     """
     ctx = prepare_enrichment_context(
         db,
@@ -1789,13 +1799,23 @@ def enrich_track(
     is_auto = ctx.best_score >= ctx.auto_threshold
     needs_gemini_metadata = is_auto and _is_unenriched_acoustid_best(ctx)
     if is_auto and not needs_gemini_metadata:
+        if force_review:
+            return _finalize_review(
+                db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
+            )
         return _finalize_auto(db, ctx, session=session)
 
     gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     if not gemini_enabled:
         if is_auto:
+            if force_review:
+                return _finalize_review(
+                    db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
+                )
             return _finalize_auto(db, ctx, session=session)
-        return _finalize_resolution(db, ctx, None, model, session=session)
+        return _finalize_resolution(
+            db, ctx, None, model, session=session, force_review=force_review
+        )
 
     gemini_input = _build_gemini_input(ctx)
     gem_result: Optional[GeminiMatchResult] = None
@@ -1829,9 +1849,19 @@ def enrich_track(
                 existing_year=ctx.raw_year,
                 existing_genres=ctx.yt_genres + ctx.existing_genres,
             )
+        if force_review:
+            return _finalize_review(
+                db, ctx, ctx.candidates[:3], confidence=ctx.best_score, session=session
+            )
         return _finalize_auto(db, ctx, session=session)
     return _finalize_resolution(
-        db, ctx, gem_result, model, gemini_error=gem_error, session=session
+        db,
+        ctx,
+        gem_result,
+        model,
+        gemini_error=gem_error,
+        session=session,
+        force_review=force_review,
     )
 
 
@@ -1845,6 +1875,7 @@ def finalize_enrichment_contexts(
     gemini_breaker: Optional[_CircuitBreaker] = None,
     session: Optional[requests.Session] = None,
     offline: bool = False,
+    force_review: bool = False,
     progress_cb: Optional[Callable[[_TrackContext, str], None]] = None,
     phase_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
 ) -> dict[int, str]:
@@ -1854,7 +1885,8 @@ def finalize_enrichment_contexts(
     needed). Remaining tracks are resolved together in Gemini request batches (respecting
     *gemini_breaker* when supplied). Tracks with no auto/review match still receive safe
     fallback tags immediately, marked ``fallback_retry`` if any enabled provider errored or
-    ``fallback_only`` when all enabled providers returned a clean miss.
+    ``fallback_only`` when all enabled providers returned a clean miss. When *force_review*
+    is True, all contexts are finalized as ``pending_review`` instead.
     """
     statuses: dict[int, str] = {}
     gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
@@ -1872,7 +1904,16 @@ def finalize_enrichment_contexts(
                 if gemini_enabled and _is_unenriched_acoustid_best(ctx):
                     needs_gemini_auto.append(ctx)
                 else:
-                    status = _finalize_auto(db, ctx, session=active_session)
+                    if force_review:
+                        status = _finalize_review(
+                            db,
+                            ctx,
+                            ctx.candidates[:3],
+                            confidence=ctx.best_score,
+                            session=active_session,
+                        )
+                    else:
+                        status = _finalize_auto(db, ctx, session=active_session)
                     statuses[ctx.track["id"]] = status
                     if progress_cb:
                         progress_cb(ctx, status)
@@ -1966,7 +2007,16 @@ def finalize_enrichment_contexts(
                     "Gemini returned no usable metadata backfill for AcoustID track #%s; keeping AcoustID tags",
                     tid,
                 )
-            status = _finalize_auto(db, ctx, session=active_session)
+            if force_review:
+                status = _finalize_review(
+                    db,
+                    ctx,
+                    ctx.candidates[:3],
+                    confidence=ctx.best_score,
+                    session=active_session,
+                )
+            else:
+                status = _finalize_auto(db, ctx, session=active_session)
             statuses[tid] = status
             if progress_cb:
                 progress_cb(ctx, status)
@@ -1988,7 +2038,13 @@ def finalize_enrichment_contexts(
                 elif gem_result.match_status != "match" and ctx.provider_errors:
                     gem_error = "Gemini returned not_found"
             status = _finalize_resolution(
-                db, ctx, gem_result, model, gemini_error=gem_error, session=active_session
+                db,
+                ctx,
+                gem_result,
+                model,
+                gemini_error=gem_error,
+                session=active_session,
+                force_review=force_review,
             )
             statuses[tid] = status
             if progress_cb:
@@ -2011,6 +2067,7 @@ def enrich_tracks_batch(
     gemini_session: Optional[requests.Session] = None,
     gemini_chunk_size: int = DEFAULT_GEMINI_CHUNK_SIZE,
     offline: bool = False,
+    force_review: bool = False,
     progress_cb: Optional[Callable[[dict[str, Any], str], None]] = None,
     phase_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
 ) -> dict[int, str]:
@@ -2178,6 +2235,7 @@ def enrich_tracks_batch(
                         gemini_breaker=gemini_breaker,
                         session=active_session,
                         offline=offline,
+                        force_review=force_review,
                         progress_cb=_cb,
                         phase_cb=phase_cb,
                     )

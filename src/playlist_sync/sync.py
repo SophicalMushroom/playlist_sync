@@ -241,6 +241,7 @@ def execute_sync_plan(
     *,
     enrich_new: bool = True,
     use_gemini: bool = True,
+    force_review: bool = False,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> SyncResult:
     """Apply a computed SyncPlan incrementally to disk and SQLite."""
@@ -448,7 +449,10 @@ def execute_sync_plan(
         # Resolve all newly adopted/downloaded tracks together, batching any Gemini calls
         if enrichment_contexts:
             statuses = finalize_enrichment_contexts(
-                db, enrichment_contexts, use_gemini=use_gemini
+                db,
+                enrichment_contexts,
+                use_gemini=use_gemini,
+                force_review=force_review,
             )
             result.pending_review_count += sum(
                 1 for s in statuses.values() if s == "pending_review"
