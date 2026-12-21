@@ -37,7 +37,7 @@ def test_clean_artist_and_title_strips_noise_and_moves_feat_to_artist() -> None:
         "Pitbull - Feel This Moment (Official Video) ft. Christina Aguilera"
     )
     assert parsed.title == "Feel This Moment"
-    assert format_artist_tag(parsed.artists) == "Pitbull, Christina Aguilera"
+    assert format_artist_tag(parsed.artists) == "Pitbull; Christina Aguilera"
 
 
 def test_clean_artist_and_title_preserves_version_qualifiers() -> None:
@@ -55,7 +55,7 @@ def test_clean_artist_and_title_with_known_artist_strips_redundant_prefix() -> N
         known_artist="The Chainsmokers",
     )
     assert parsed.title == "Roses"
-    assert format_artist_tag(parsed.artists) == "The Chainsmokers, ROZES"
+    assert format_artist_tag(parsed.artists) == "The Chainsmokers; ROZES"
 
 
 def test_has_version_mismatch_guards_remixes_and_live_tracks() -> None:

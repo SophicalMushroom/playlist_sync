@@ -148,7 +148,7 @@ def fetch_video_metadata(
 def _normalize_yt_info(info: dict[str, Any], video_id: str) -> dict[str, Any]:
     artist = info.get("artist") or info.get("creator")
     if isinstance(artist, list):
-        artist = ", ".join(str(a) for a in artist if a)
+        artist = "; ".join(str(a) for a in artist if a)
     return {
         "id": info.get("id") or video_id,
         "title": info.get("title") or "",

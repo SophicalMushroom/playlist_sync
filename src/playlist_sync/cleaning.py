@@ -251,7 +251,7 @@ def _dedupe_artists(artists: list[str]) -> list[str]:
 
 def format_artist_tag(artists: list[str]) -> str:
     """Format an artist list cleanly for ID3 TPE1 and SQLite storage."""
-    return ", ".join(_dedupe_artists(artists))
+    return "; ".join(_dedupe_artists(artists))
 
 
 def normalize_genres(genres: Any) -> list[str]:
