@@ -14,11 +14,13 @@ import requests
 from playlist_sync.db import LibraryDB
 from playlist_sync.enrich import (
     AcoustIDSetupError,
+    backfill_missing_cover_art,
     enrich_track,
     enrich_tracks_batch,
     lookup_acoustid,
     lookup_musicbrainz_recording,
     resolve_cover_art,
+    resolve_cover_art_with_source,
     score_candidate,
     search_musicbrainz,
 )
@@ -1555,5 +1557,207 @@ def test_enrich_tracks_batch_emits_phase_events_and_updated_progress_metadata(
     assert track_b["_enrichment"]["proposed_title"] == "Track B (Original)"
     assert track_b["_enrichment"]["proposed_artist"] == "Artist B"
     assert track_b["_enrichment"]["proposed_source"] == "gemini"
+
+
+def test_crop_thumbnail_square_trims_letterbox_bars() -> None:
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (480, 360), color=(0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([(0, 45), (479, 314)], fill=(30, 140, 220))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=95)
+
+    sq_bytes = crop_thumbnail_square(buf.getvalue())
+    assert sq_bytes is not None
+    with Image.open(BytesIO(sq_bytes)) as out:
+        assert out.size[0] == out.size[1]
+        assert 260 <= out.size[0] <= 280
+        # Top and bottom edges of the cropped cover should match the blue content, not black bars
+        mid_x = out.size[0] // 2
+        assert out.getpixel((mid_x, 5))[2] > 180
+        assert out.getpixel((mid_x, out.size[1] - 6))[2] > 180
+
+
+def test_resolve_cover_art_falls_back_to_ytimg_when_raw_thumb_missing() -> None:
+    sd_url = "https://i.ytimg.com/vi/yt123/sddefault.jpg"
+    calls: list[str] = []
+    art = make_jpeg_bytes(640, 360, color=(40, 160, 80))
+
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        calls.append(url)
+        if url == sd_url:
+            return MagicMock(status_code=200, content=art)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+    img, src = resolve_cover_art_with_source(
+        {"has_art": False},
+        None,
+        None,
+        youtube_id="yt123",
+        session=sess,
+    )
+    assert img is not None
+    assert src == "youtube"
+    assert calls == [
+        "https://i.ytimg.com/vi/yt123/maxresdefault.jpg",
+        "https://i.ytimg.com/vi/yt123/sddefault.jpg",
+    ]
+
+
+def test_enrich_caches_ytimg_thumbnail_url_when_raw_yt_thumbnail_missing(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+) -> None:
+    mp3_path = make_mp3(lib_dir / "Artist - Migrated Song.mp3", frames=120)
+    with db.transaction():
+        tid = db.insert_track(
+            youtube_id="ytmig",
+            file_path="Artist - Migrated Song.mp3",
+            source="youtube",
+            status="active",
+            position=1,
+            raw_yt_title="Artist - Migrated Song",
+            raw_yt_thumbnail=None,
+        )
+
+    yt_art = make_jpeg_bytes(1280, 720, color=(90, 50, 200))
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        if "musicbrainz.org" in url:
+            return MagicMock(status_code=200, json=lambda: {"recordings": []})
+        if url == "https://i.ytimg.com/vi/ytmig/maxresdefault.jpg":
+            return MagicMock(status_code=200, content=yt_art)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+
+    status = enrich_track(db, db.get_track(tid), session=sess, use_gemini=False)
+    assert status == "fallback_only"
+    assert read_mp3_info(mp3_path)["has_art"] is True
+    updated = db.get_track(tid)
+    assert updated["raw_yt_thumbnail"] == "https://i.ytimg.com/vi/ytmig/maxresdefault.jpg"
+    assert updated["enrichment_provenance"]["fields"]["cover"] == "youtube"
+
+
+def test_backfill_missing_cover_art_preserves_locked_tags_and_uses_mb_then_youtube(
+    db: LibraryDB, lib_dir: Path, make_mp3: Callable[[Path, int], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("playlist_sync.enrich._mb_limiter.wait", lambda: None)
+    p_locked = make_mp3(lib_dir / "Locked Track.mp3", frames=120)
+    write_mp3_tags(p_locked, title="Custom Locked Title", artist="Locked Artist", album="Locked Album")
+    p_yt = make_mp3(lib_dir / "Auto YT Track.mp3", frames=120)
+    write_mp3_tags(p_yt, title="Auto YT Song", artist="YT Artist")
+    p_kept = make_mp3(lib_dir / "Already Tagged.mp3", frames=120)
+    write_mp3_tags(p_kept, title="Kept", cover_bytes=make_jpeg_bytes(200, 200))
+
+    dur = read_mp3_info(p_locked)["duration_sec"]
+    with db.transaction():
+        tid_locked = db.insert_track(
+            youtube_id="yt_lk",
+            file_path="Locked Track.mp3",
+            source="youtube",
+            status="active",
+            position=1,
+            title="Custom Locked Title",
+            artist="Locked Artist",
+            album="Locked Album",
+            duration_sec=dur,
+            enrichment_status="reviewed",
+            enrichment_source="manual",
+            tags_locked=1,
+        )
+        tid_yt = db.insert_track(
+            youtube_id="yt_fb",
+            file_path="Auto YT Track.mp3",
+            source="youtube",
+            status="active",
+            position=2,
+            title="Auto YT Song",
+            artist="YT Artist",
+            duration_sec=dur,
+            enrichment_status="auto_tagged",
+            enrichment_source="acoustid",
+            raw_yt_thumbnail=None,
+        )
+        tid_kept = db.insert_track(
+            youtube_id="yt_kp",
+            file_path="Already Tagged.mp3",
+            source="youtube",
+            status="active",
+            position=3,
+            title="Kept",
+            enrichment_status="auto_tagged",
+        )
+
+    mb_art = make_jpeg_bytes(500, 500, color=(200, 40, 40))
+    yt_art = make_jpeg_bytes(1280, 720, color=(40, 200, 40))
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs: Any) -> MagicMock:
+        if "musicbrainz.org" in url and "Custom%20Locked%20Title" in url:
+            return MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "recordings": [
+                        {
+                            "id": "rec-lk",
+                            "title": "Custom Locked Title",
+                            "length": int(round(dur * 1000)),
+                            "artist-credit": [{"artist": {"name": "Locked Artist"}}],
+                            "releases": [
+                                {
+                                    "id": "rel-lk",
+                                    "title": "Different MB Album",
+                                    "status": "Official",
+                                    "date": "2020",
+                                    "release-group": {"id": "rg-lk", "primary-type": "Album"},
+                                }
+                            ],
+                        }
+                    ]
+                },
+            )
+        if "musicbrainz.org" in url:
+            return MagicMock(status_code=200, json=lambda: {"recordings": []})
+        if url == "https://coverartarchive.org/release/rel-lk/front-500":
+            return MagicMock(status_code=200, content=mb_art)
+        if url == "https://i.ytimg.com/vi/yt_fb/maxresdefault.jpg":
+            return MagicMock(status_code=200, content=yt_art)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+
+    tracks = [db.get_track(tid_locked), db.get_track(tid_yt), db.get_track(tid_kept)]
+    outcomes = backfill_missing_cover_art(db, tracks, session=sess)
+
+    assert outcomes == {
+        tid_locked: "musicbrainz",
+        tid_yt: "youtube",
+        tid_kept: "existing_tags",
+    }
+
+    locked_tags = read_mp3_info(p_locked)
+    assert locked_tags["has_art"] is True
+    assert locked_tags["title"] == "Custom Locked Title"
+    assert locked_tags["album"] == "Locked Album"  # existing album NOT overwritten by MB
+    locked_row = db.get_track(tid_locked)
+    assert locked_row["tags_locked"] == 1
+    assert locked_row["enrichment_status"] == "reviewed"
+    assert locked_row["enrichment_provenance"]["fields"]["cover"] == "musicbrainz"
+
+    yt_tags = read_mp3_info(p_yt)
+    assert yt_tags["has_art"] is True
+    assert yt_tags["title"] == "Auto YT Song"
+    yt_row = db.get_track(tid_yt)
+    assert yt_row["enrichment_status"] == "auto_tagged"
+    assert yt_row["raw_yt_thumbnail"] == "https://i.ytimg.com/vi/yt_fb/maxresdefault.jpg"
+    assert yt_row["enrichment_provenance"]["fields"]["cover"] == "youtube"
+
 
 

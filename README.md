@@ -352,7 +352,7 @@ Tier 5 — Finalize ID3 + SQLite:
 - **`fallback_retry` vs `fallback_only`:** Tracks where AcoustID, MusicBrainz, or Gemini errored (e.g., HTTP `503`/`429`, network error, or open circuit breaker) are tagged with safe fallbacks *and* marked `fallback_retry` (with the reason saved in `enrichment_error`). The next `playlist-sync enrich` retries both `pending` and `fallback_retry` tracks automatically, and `playlist-sync status` displays retryable counts when present. Tracks where every enabled provider responded cleanly with no match are marked `fallback_only` and are only rechecked when you pass `--recheck-fallbacks`.
 - **AcoustID prerequisites:** When `acoustid_api_key` is empty, Tier 2 is skipped silently. When `acoustid_api_key` is configured and you run online enrichment (`enrich`, `sync`, `add`), `playlist-sync` fails loudly upfront if `fpcalc` is not on `PATH` or the `fingerprint` extra (`pyacoustid`) is not installed. `--offline` and `--no-enrich` skip this check.
 - **Circuit breakers & rate limits:** AcoustID is rate-limited to `0.4s` between requests and opens its run-level breaker after **3 consecutive** API/network failures (`FingerprintGenerationError` skips only the unreadable file without tripping the breaker). MusicBrainz recording lookups (Tier 2) and text searches (Tier 3) share the `1.1s` limiter and a run-level breaker that opens after **3 consecutive** transient failures (`503`, `429`, `5xx`, network/JSON error). Gemini opens its breaker after **1 failed batch** (once its retries are exhausted). Remaining tracks in the run skip open providers and fall back to `fallback_retry`.
-- **Cover art & release-group fallbacks:** Every path (auto-tag, review acceptance, fallback) keeps existing embedded art untouched -> Cover Art Archive **release** cover (`/release/{id}/front-500`) -> Cover Art Archive **release-group** cover (`/release-group/{id}/front-500`) -> cropped square YouTube thumbnail -> skip if none. Release year prefers the picked release's `date`, falling back to `release-group.first-release-date`, then Tier 1 metadata.
+- **Cover art & release-group fallbacks:** Every path (auto-tag, review acceptance, fallback) keeps existing embedded art untouched -> Cover Art Archive **release** cover (`/release/{id}/front-500`) -> Cover Art Archive **release-group** cover (`/release-group/{id}/front-500`) -> cropped square YouTube thumbnail (using `raw_yt_thumbnail`, or probing `i.ytimg.com` `maxresdefault`/`sddefault`/`hqdefault` from `youtube_id`, trimming any 4:3 letterbox bars) -> skip if none. Release year prefers the picked release's `date`, falling back to `release-group.first-release-date`, then Tier 1 metadata.
 - **MusicBrainz 503 / rate limits:** By default, each search or recording lookup makes one attempt; run `playlist-sync config --musicbrainz-attempts 4` to retry with increasing delays (saved in the library database).
 - **Progress output & audit logs:** `enrich` (and `add` when enriching) prints active providers, batch/Gemini progress, and per-track outcomes (`auto` with winning provider, confidence score, enriched fields, and cover source; `review` with proposed candidate, score, and raw title; `retry`/`fallback` with compact reason codes such as `mb:breaker`, `mb:503`, `gemini:empty`, `offline`, or `no_match`), followed by a run summary of sources, cover art coverage, elapsed time, and any tripped circuit breakers. `Songs/.playlist_sync.log` always records the `INFO` decision trail for every track, and passing `-v` / `--verbose` includes `DEBUG` query strings, candidate score breakdowns, and per-field provenance.
 
@@ -368,6 +368,12 @@ playlist-sync enrich --offline          # alias: --fallback-only
 
 # Also re-check tracks previously marked fallback_only
 playlist-sync enrich --recheck-fallbacks
+
+# Backfill missing cover art (APIC) on existing MP3s without changing text tags or lock state
+playlist-sync enrich --missing-art
+
+# Fast cover-art backfill using YouTube thumbnails directly (skips MusicBrainz lookups)
+playlist-sync enrich --missing-art --no-musicbrainz
 ```
 
 ### Optional Gemini fallback enrichment

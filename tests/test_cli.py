@@ -666,7 +666,11 @@ def test_cli_enrich_logs_informative_progress_summary_and_log_file(
             ]
         raise RuntimeError("MusicBrainz returned HTTP 503 after 1 attempt(s)")
 
-    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb):
+    empty_sess = MagicMock()
+    empty_sess.get.return_value = MagicMock(status_code=404, content=b"")
+    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb), patch(
+        "playlist_sync.enrich.requests.Session", return_value=empty_sess
+    ):
         res = runner.invoke(app, ["enrich", "--no-gemini"], env={"COLUMNS": "200"})
 
     assert res.exit_code == 0, res.output
@@ -685,7 +689,9 @@ def test_cli_enrich_logs_informative_progress_summary_and_log_file(
     assert "Tier 1 cleaned:" not in log_text
 
     # With -v, debug logs are also recorded to .playlist_sync.log
-    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb):
+    with patch("playlist_sync.enrich.search_musicbrainz", side_effect=_fake_mb), patch(
+        "playlist_sync.enrich.requests.Session", return_value=empty_sess
+    ):
         res_v = runner.invoke(app, ["-v", "enrich", "--no-gemini"], env={"COLUMNS": "200"})
     assert res_v.exit_code == 0, res_v.output
     log_text_v = (lib / ".playlist_sync.log").read_text(encoding="utf-8")
@@ -1001,6 +1007,80 @@ def test_cli_review_manual_edit_option_updates_year(
         assert t["release_year"] == 2008
         assert t["tags_locked"] == 1
     assert read_mp3_info(lib / "Hydrology.mp3")["release_year"] == 2008
+
+
+def test_cli_enrich_missing_art_backfills_only_missing_and_validates_flags(
+    tmp_path: Path, make_mp3: Callable[[Path, int], Path]
+) -> None:
+    from conftest import make_jpeg_bytes
+    from playlist_sync.tagging import write_mp3_tags
+
+    lib = tmp_path / "Songs"
+    runner.invoke(
+        app,
+        ["init", "--playlist-url", "https://www.youtube.com/playlist?list=PLART", "--library", str(lib), "--no-download"],
+    )
+    p1 = make_mp3(lib / "Locked YT.mp3")
+    write_mp3_tags(p1, title="Keep Me", artist="Keep Artist")
+    p2 = make_mp3(lib / "Already Art.mp3")
+    write_mp3_tags(p2, title="Has Art", cover_bytes=make_jpeg_bytes(200, 200))
+
+    with LibraryDB.open(lib) as db:
+        with db.transaction():
+            tid1 = db.insert_track(
+                youtube_id="yt_art1",
+                file_path="Locked YT.mp3",
+                source="youtube",
+                status="active",
+                position=1,
+                title="Keep Me",
+                artist="Keep Artist",
+                enrichment_status="reviewed",
+                tags_locked=1,
+            )
+            db.insert_track(
+                youtube_id="yt_art2",
+                file_path="Already Art.mp3",
+                source="youtube",
+                status="active",
+                position=2,
+                title="Has Art",
+                enrichment_status="auto_tagged",
+            )
+
+    res_bad1 = runner.invoke(app, ["enrich", "--no-musicbrainz"])
+    assert res_bad1.exit_code == 1
+    res_bad2 = runner.invoke(app, ["enrich", "--missing-art", "--offline"])
+    assert res_bad2.exit_code == 1
+
+    yt_art = make_jpeg_bytes(1280, 720, color=(15, 160, 210))
+    sess = MagicMock()
+
+    def _get(url: str, **_kwargs) -> MagicMock:  # type: ignore[no-untyped-def]
+        if url == "https://i.ytimg.com/vi/yt_art1/maxresdefault.jpg":
+            return MagicMock(status_code=200, content=yt_art)
+        return MagicMock(status_code=404, content=b"")
+
+    sess.get.side_effect = _get
+    with patch("playlist_sync.enrich.requests.Session", return_value=sess):
+        res = runner.invoke(app, ["enrich", "--missing-art", "--no-musicbrainz"])
+
+    assert res.exit_code == 0, res.output
+    assert "1 cover(s) added (1 YouTube)" in " ".join(res.output.split())
+    tags1 = read_mp3_info(p1)
+    assert tags1["has_art"] is True
+    assert tags1["title"] == "Keep Me"
+    with LibraryDB.open(lib) as db:
+        row1 = db.get_track(tid1)
+        assert row1["raw_yt_thumbnail"] == "https://i.ytimg.com/vi/yt_art1/maxresdefault.jpg"
+        assert row1["tags_locked"] == 1
+        assert row1["enrichment_provenance"]["fields"]["cover"] == "youtube"
+
+    # Re-running reports nothing left to backfill
+    res_again = runner.invoke(app, ["enrich", "--missing-art", "--no-musicbrainz"])
+    assert res_again.exit_code == 0, res_again.output
+    assert "already have cover art" in res_again.output
+
 
 
 

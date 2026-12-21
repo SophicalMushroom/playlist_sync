@@ -203,11 +203,15 @@ def test_sync_batches_gemini_calls_across_new_downloads(
             }
         )
 
+    from unittest.mock import MagicMock
+
+    empty_sess = MagicMock()
+    empty_sess.get.return_value = MagicMock(status_code=404, content=b"")
     with patch("playlist_sync.sync.fetch_playlist", return_value=entries), patch(
         "playlist_sync.sync.download_audio", side_effect=_download
     ), patch("playlist_sync.enrich.search_musicbrainz", return_value=[]), patch(
         "playlist_sync.enrich.resolve_batches", side_effect=_fake_resolve_batches
-    ):
+    ), patch("playlist_sync.enrich.requests.Session", return_value=empty_sess):
         plan = prepare_sync_plan(db)
         res = execute_sync_plan(db, plan, enrich_new=True)
 

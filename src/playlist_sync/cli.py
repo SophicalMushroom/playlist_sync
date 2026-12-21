@@ -37,6 +37,7 @@ from playlist_sync.config import (
 from playlist_sync.db import DEFAULT_MUSICBRAINZ_ATTEMPTS, LibraryDB
 from playlist_sync.enrich import (
     AcoustIDSetupError,
+    backfill_missing_cover_art,
     build_provenance,
     enrich_tracks_batch,
     merge_genre_sources,
@@ -653,6 +654,101 @@ def sync(
         _notify_pending_reviews(db)
 
 
+def _run_missing_art_backfill(
+    db: LibraryDB,
+    *,
+    limit: Optional[int],
+    use_musicbrainz: bool,
+) -> None:
+    tracks = db.list_tracks(statuses=("active", "orphaned"))
+    queue: list[dict[str, Any]] = []
+    for t in tracks:
+        rel_path = t.get("file_path")
+        if not rel_path:
+            continue
+        mp3_path = db.library_path / rel_path
+        if not mp3_path.exists():
+            continue
+        if not read_mp3_info(mp3_path).get("has_art"):
+            queue.append(t)
+            if limit is not None and len(queue) >= limit:
+                break
+
+    if not queue:
+        console.print("[green]All tracked MP3s already have cover art.[/green]")
+        return
+
+    total = len(queue)
+    console.print(
+        f"Backfilling cover art for [bold]{total}[/bold] track(s)… (Ctrl+C anytime to stop safely)"
+    )
+    mb_str = "on" if use_musicbrainz else "off"
+    console.print(f"[dim]Cover sources: MusicBrainz CAA {mb_str} | YouTube thumbnail fallback on[/dim]")
+
+    seen = 0
+    summary: dict[str, Any] = {}
+
+    def _progress(track: dict[str, Any], outcome: str) -> None:
+        nonlocal seen
+        seen += 1
+        label = _format_artist_title(
+            track.get("artist"),
+            track.get("title"),
+            track.get("file_path") or f"#{track['id']}",
+        )
+        badge = {
+            "musicbrainz": "[green]art:mb[/green]  ",
+            "youtube": "[cyan]art:yt[/cyan]  ",
+            "existing_tags": "[dim]art:kept[/dim]",
+            "none": "[dim]none[/dim]    ",
+            "error": "[red]error[/red]   ",
+        }.get(outcome, escape(outcome))
+        if outcome == "error":
+            reasons = (track.get("_enrichment") or {}).get("reasons") or []
+            reason_tag = f"[red]{escape('[' + ', '.join(reasons) + ']')}[/red] " if reasons else ""
+            console.print(f"  {escape(f'[{seen}/{total}]')} {badge} {reason_tag}{escape(label)}")
+        else:
+            console.print(f"  {escape(f'[{seen}/{total}]')} {badge} {escape(label)}")
+
+    def _phase(event: str, info: dict[str, Any]) -> None:
+        if event == "backfill_done":
+            summary.update(info)
+
+    try:
+        backfill_missing_cover_art(
+            db,
+            queue,
+            use_musicbrainz=use_musicbrainz,
+            progress_cb=_progress,
+            phase_cb=_phase,
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted — progress saved so far.[/yellow]")
+
+    cov_counts = summary.get("cover_counts") or {}
+    mb_cov = cov_counts.get("musicbrainz", 0)
+    yt_cov = cov_counts.get("youtube", 0)
+    none_cov = cov_counts.get("none", 0)
+    err_cov = cov_counts.get("error", 0)
+    added = mb_cov + yt_cov
+    parts: list[str] = []
+    if mb_cov:
+        parts.append(f"{mb_cov} MusicBrainz")
+    if yt_cov:
+        parts.append(f"{yt_cov} YouTube")
+    detail = f" ({', '.join(parts)})" if parts else ""
+    elapsed = summary.get("elapsed_sec")
+    elapsed_str = f" | Elapsed: {elapsed:.1f}s" if elapsed is not None else ""
+    console.print(
+        f"\nDone: [green]{added} cover(s) added[/green]{detail}, "
+        f"{none_cov} not found, [red]{err_cov} error(s)[/red].{elapsed_str}"
+    )
+    breakers = summary.get("breakers_tripped") or {}
+    if breakers:
+        breaker_str = "; ".join(f"{name} ({reason})" for name, reason in breakers.items())
+        console.print(f"[yellow]Circuit breakers opened:[/yellow] {escape(breaker_str)}")
+
+
 @app.command()
 def enrich(
     ctx: typer.Context,
@@ -670,12 +766,35 @@ def enrich(
         False, "--offline", "--fallback-only",
         help="Skip online lookups (MusicBrainz/AcoustID/Gemini) and apply local/YouTube fallback tags marked for later retry.",
     ),
+    missing_art: bool = typer.Option(
+        False, "--missing-art",
+        help="Backfill missing cover art (APIC) on existing MP3s without altering text tags or lock state.",
+    ),
+    no_musicbrainz: bool = typer.Option(
+        False, "--no-musicbrainz",
+        help="With --missing-art, skip MusicBrainz Cover Art Archive and fetch YouTube thumbnails directly.",
+    ),
 ) -> None:
     """Populate ID3 Artist, Title, Album, genres, and Cover Art for pending tracks.
 
     Prints active providers, batch milestones, and per-track match source, score, and retry/review reasons. Full decision details are written to .playlist_sync.log (pass -v to also stream debug logs to the console).
     """
+    if no_musicbrainz and not missing_art:
+        console.print("[red]Error:[/red] --no-musicbrainz can only be used with --missing-art.")
+        raise typer.Exit(code=1)
+    if missing_art and offline:
+        console.print("[red]Error:[/red] --missing-art requires network access and cannot be combined with --offline.")
+        raise typer.Exit(code=1)
+
     with _open_db(ctx) as db:
+        if missing_art:
+            _run_missing_art_backfill(
+                db,
+                limit=limit,
+                use_musicbrainz=not no_musicbrainz,
+            )
+            return
+
         tracks = db.list_tracks(statuses=("active", "orphaned"))
         target_statuses = (
             {"pending", "fallback_retry", "fallback_only"}
@@ -864,6 +983,7 @@ def review(ctx: typer.Context) -> None:
                         cand.get("cover_art_url"),
                         track.get("raw_yt_thumbnail"),
                         fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
+                        youtube_id=track.get("youtube_id"),
                     )
                 else:
                     cover = resolve_cover_art(
@@ -871,6 +991,7 @@ def review(ctx: typer.Context) -> None:
                         cand.get("cover_art_url"),
                         track.get("raw_yt_thumbnail"),
                         fallback_catalog_cover_url=breakdown.get("fallback_cover_art_url"),
+                        youtube_id=track.get("youtube_id"),
                     )
                     if mp3_info.get("has_art"):
                         cover_source = "existing_tags"

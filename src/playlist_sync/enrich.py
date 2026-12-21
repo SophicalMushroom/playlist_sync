@@ -43,6 +43,7 @@ logger = logging.getLogger("playlist_sync.enrich")
 MB_USER_AGENT = "PlaylistSync/0.2.0 (https://github.com/SophicalMushroom/playlist_sync)"
 MB_BASE_URL = "https://musicbrainz.org/ws/2"
 CAA_BASE_URL = "https://coverartarchive.org"
+YT_THUMBNAIL_VARIANTS = ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg")
 
 
 class RateLimiter:
@@ -708,33 +709,72 @@ def merge_genre_sources(
     return merged, sources
 
 
-def download_cover_art_with_source(
+def youtube_thumbnail_candidates(youtube_id: Optional[str]) -> list[str]:
+    """Return ordered fallback YouTube thumbnail URLs for a video ID."""
+    vid = (youtube_id or "").strip()
+    if not vid:
+        return []
+    encoded = urllib.parse.quote(vid, safe="")
+    return [f"https://i.ytimg.com/vi/{encoded}/{variant}" for variant in YT_THUMBNAIL_VARIANTS]
+
+
+def _download_cover_art_details(
     cover_art_url: Optional[str],
     fallback_thumb_url: Optional[str],
     *,
     fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
     session: Optional[requests.Session] = None,
-) -> tuple[Optional[bytes], Optional[str]]:
-    """Fetch cover art and return ``(image_bytes, source)``."""
+) -> tuple[Optional[bytes], Optional[str], Optional[str]]:
+    """Fetch cover art and return ``(image_bytes, source, resolved_url)``."""
+    candidates: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
+    def _add(url: Optional[str], source: str) -> None:
+        if url and url not in seen_urls:
+            seen_urls.add(url)
+            candidates.append((url, source))
+
+    _add(cover_art_url, "musicbrainz")
+    _add(fallback_catalog_cover_url, "musicbrainz")
+    _add(fallback_thumb_url, "youtube")
+    for yt_url in youtube_thumbnail_candidates(youtube_id):
+        _add(yt_url, "youtube")
+
+    if not candidates:
+        return None, None, None
+
     sess = session or requests.Session()
     headers = {"User-Agent": MB_USER_AGENT}
-
-    for url, source in (
-        (cover_art_url, "musicbrainz"),
-        (fallback_catalog_cover_url, "musicbrainz"),
-        (fallback_thumb_url, "youtube"),
-    ):
-        if not url:
-            continue
+    for url, source in candidates:
         try:
             resp = sess.get(url, headers=headers, timeout=12)
             if resp.status_code == 200 and resp.content:
                 cropped = crop_thumbnail_square(resp.content)
                 if cropped:
-                    return cropped, source
+                    return cropped, source, url
         except Exception as exc:
             logger.debug("Cover art fetch failed for %s: %s", url, exc)
-    return None, None
+    return None, None, None
+
+
+def download_cover_art_with_source(
+    cover_art_url: Optional[str],
+    fallback_thumb_url: Optional[str],
+    *,
+    fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> tuple[Optional[bytes], Optional[str]]:
+    """Fetch cover art and return ``(image_bytes, source)``."""
+    img, source, _url = _download_cover_art_details(
+        cover_art_url,
+        fallback_thumb_url,
+        fallback_catalog_cover_url=fallback_catalog_cover_url,
+        youtube_id=youtube_id,
+        session=session,
+    )
+    return img, source
 
 
 def download_cover_art(
@@ -742,6 +782,7 @@ def download_cover_art(
     fallback_thumb_url: Optional[str],
     *,
     fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
     """Fetch release cover art, then release-group cover art, else square-cropped YouTube thumb."""
@@ -749,9 +790,31 @@ def download_cover_art(
         cover_art_url,
         fallback_thumb_url,
         fallback_catalog_cover_url=fallback_catalog_cover_url,
+        youtube_id=youtube_id,
         session=session,
     )
     return img
+
+
+def _resolve_cover_art_details(
+    mp3_info: dict[str, Any],
+    catalog_cover_url: Optional[str],
+    yt_thumbnail_url: Optional[str],
+    *,
+    fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> tuple[Optional[bytes], Optional[str], Optional[str]]:
+    """Shared cover-art precedence rule returning ``(image_bytes, cover_source, resolved_url)``."""
+    if mp3_info.get("has_art"):
+        return None, "existing_tags", None
+    return _download_cover_art_details(
+        catalog_cover_url,
+        yt_thumbnail_url,
+        fallback_catalog_cover_url=fallback_catalog_cover_url,
+        youtube_id=youtube_id,
+        session=session,
+    )
 
 
 def resolve_cover_art_with_source(
@@ -760,17 +823,19 @@ def resolve_cover_art_with_source(
     yt_thumbnail_url: Optional[str],
     *,
     fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> tuple[Optional[bytes], Optional[str]]:
     """Shared cover-art precedence rule returning ``(image_bytes, cover_source)``."""
-    if mp3_info.get("has_art"):
-        return None, "existing_tags"
-    return download_cover_art_with_source(
+    img, source, _url = _resolve_cover_art_details(
+        mp3_info,
         catalog_cover_url,
         yt_thumbnail_url,
         fallback_catalog_cover_url=fallback_catalog_cover_url,
+        youtube_id=youtube_id,
         session=session,
     )
+    return img, source
 
 
 def resolve_cover_art(
@@ -779,20 +844,23 @@ def resolve_cover_art(
     yt_thumbnail_url: Optional[str],
     *,
     fallback_catalog_cover_url: Optional[str] = None,
+    youtube_id: Optional[str] = None,
     session: Optional[requests.Session] = None,
 ) -> Optional[bytes]:
     """Shared cover-art precedence rule, applied on every enrichment/review/fallback path.
 
     Priority: (1) existing embedded artwork is kept untouched; (2) otherwise the Cover Art
     Archive release cover; (3) otherwise the Cover Art Archive release-group cover;
-    (4) otherwise the cropped square YouTube thumbnail. Returns None when nothing should
-    be written (including when existing art should be left alone).
+    (4) otherwise the cropped square YouTube thumbnail (stored URL or ``i.ytimg.com``
+    fallback from ``youtube_id``). Returns None when nothing should be written
+    (including when existing art should be left alone).
     """
     img, _ = resolve_cover_art_with_source(
         mp3_info,
         catalog_cover_url,
         yt_thumbnail_url,
         fallback_catalog_cover_url=fallback_catalog_cover_url,
+        youtube_id=youtube_id,
         session=session,
     )
     return img
@@ -884,6 +952,7 @@ class _TrackContext:
     fallback_artist_source: Optional[str] = None
     raw_album_source: Optional[str] = None
     raw_year_source: Optional[str] = None
+    offline: bool = False
     progress_track: Optional[dict[str, Any]] = None
 
 
@@ -1183,6 +1252,7 @@ def prepare_enrichment_context(
         fallback_artist_source=fallback_artist_source,
         raw_album_source=raw_album_source,
         raw_year_source=raw_year_source,
+        offline=offline,
     )
 
 
@@ -1217,12 +1287,16 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
     final_year = cand_year or ctx.raw_year
     year_source = (fs.get("year") or provider) if cand_year else (ctx.raw_year_source if final_year else None)
 
-    cover_bytes, cover_source = resolve_cover_art_with_source(
+    cover_bytes, cover_source, resolved_cover_url = _resolve_cover_art_details(
         ctx.mp3_info,
         best.get("cover_art_url"),
         ctx.fallback_thumb,
         fallback_catalog_cover_url=_fallback_catalog_cover_url(best),
+        youtube_id=ctx.track.get("youtube_id"),
         session=session,
+    )
+    saved_yt_thumb = ctx.fallback_thumb or (
+        resolved_cover_url if cover_source == "youtube" else None
     )
 
     gemini_model = breakdown.get("gemini_model") or (
@@ -1266,7 +1340,7 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
             duration_sec=ctx.duration_sec,
             raw_yt_title=ctx.yt_title,
             raw_yt_uploader=ctx.yt_uploader,
-            raw_yt_thumbnail=ctx.fallback_thumb,
+            raw_yt_thumbnail=saved_yt_thumb,
             enrichment_status="auto_tagged",
             enrichment_confidence=ctx.best_score,
             enrichment_error=None,
@@ -1307,10 +1381,22 @@ def _finalize_auto(db: LibraryDB, ctx: _TrackContext, *, session: Optional[reque
 
 def _apply_fallback_tags(
     ctx: _TrackContext, *, session: Optional[requests.Session] = None
-) -> tuple[list[str], str, dict[str, Any]]:
+) -> tuple[list[str], str, dict[str, Any], Optional[str]]:
     """Write conservative safe-fallback ID3 tags without wiping existing populated fields."""
-    cover_bytes, cover_source = resolve_cover_art_with_source(
-        ctx.mp3_info, None, ctx.fallback_thumb, session=session
+    if ctx.offline:
+        cover_bytes = None
+        cover_source = "existing_tags" if ctx.mp3_info.get("has_art") else None
+        resolved_cover_url = None
+    else:
+        cover_bytes, cover_source, resolved_cover_url = _resolve_cover_art_details(
+            ctx.mp3_info,
+            None,
+            ctx.fallback_thumb,
+            youtube_id=ctx.track.get("youtube_id"),
+            session=session,
+        )
+    saved_yt_thumb = ctx.fallback_thumb or (
+        resolved_cover_url if cover_source == "youtube" else None
     )
     fallback_genres, genre_sources = merge_genre_sources(
         (ctx.yt_genres, "youtube"),
@@ -1350,7 +1436,7 @@ def _apply_fallback_tags(
             "cover": cover_source,
         },
     )
-    return fallback_genres, match_source, provenance
+    return fallback_genres, match_source, provenance, saved_yt_thumb
 
 
 def _finalize_review(
@@ -1361,7 +1447,9 @@ def _finalize_review(
     confidence: Optional[float],
     session: Optional[requests.Session] = None,
 ) -> str:
-    fallback_genres, match_source, provenance = _apply_fallback_tags(ctx, session=session)
+    fallback_genres, match_source, provenance, saved_yt_thumb = _apply_fallback_tags(
+        ctx, session=session
+    )
     saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
     with db.transaction():
         db.replace_pending_candidates(ctx.track["id"], candidates_for_review)
@@ -1375,7 +1463,7 @@ def _finalize_review(
             duration_sec=ctx.duration_sec,
             raw_yt_title=ctx.yt_title,
             raw_yt_uploader=ctx.yt_uploader,
-            raw_yt_thumbnail=ctx.fallback_thumb,
+            raw_yt_thumbnail=saved_yt_thumb,
             enrichment_status="pending_review",
             enrichment_confidence=confidence,
             enrichment_error=None,
@@ -1430,7 +1518,9 @@ def _finalize_fallback_only(
     reasons: Optional[list[str]] = None,
     session: Optional[requests.Session] = None,
 ) -> str:
-    fallback_genres, match_source, provenance = _apply_fallback_tags(ctx, session=session)
+    fallback_genres, match_source, provenance, saved_yt_thumb = _apply_fallback_tags(
+        ctx, session=session
+    )
     saved_artist = ctx.fallback_artist or ctx.mp3_info.get("artist") or ctx.track.get("artist") or None
     status = "fallback_retry" if retryable_error else "fallback_only"
     with db.transaction():
@@ -1445,7 +1535,7 @@ def _finalize_fallback_only(
             duration_sec=ctx.duration_sec,
             raw_yt_title=ctx.yt_title,
             raw_yt_uploader=ctx.yt_uploader,
-            raw_yt_thumbnail=ctx.fallback_thumb,
+            raw_yt_thumbnail=saved_yt_thumb,
             enrichment_status=status,
             enrichment_confidence=ctx.best_score if ctx.best else None,
             enrichment_error=retryable_error,
@@ -1770,133 +1860,142 @@ def finalize_enrichment_contexts(
     gemini_enabled, api_key, model = _gemini_settings(db, use_gemini and not offline)
     needs_gemini_auto: list[_TrackContext] = []
     unresolved: list[_TrackContext] = []
+    owned_session: Optional[requests.Session] = None
+    active_session = session
+    if active_session is None and not offline:
+        owned_session = requests.Session()
+        active_session = owned_session
 
-    for ctx in contexts:
-        if ctx.best_score >= ctx.auto_threshold:
-            if gemini_enabled and _is_unenriched_acoustid_best(ctx):
-                needs_gemini_auto.append(ctx)
-            else:
-                status = _finalize_auto(db, ctx, session=session)
-                statuses[ctx.track["id"]] = status
-                if progress_cb:
-                    progress_cb(ctx, status)
-        else:
-            unresolved.append(ctx)
-
-    gemini_queue = needs_gemini_auto + unresolved
-    if not gemini_queue:
-        return statuses
-
-    gemini_results: dict[str, GeminiMatchResult] = {}
-    failed_item_ids: set[str] = set()
-    batch_error_summary: Optional[str] = None
-
-    if gemini_enabled:
-        if gemini_breaker is not None and gemini_breaker.is_open:
-            reason = gemini_breaker.last_error or "circuit breaker open"
-            batch_error_summary = f"Gemini skipped (circuit breaker open: {reason})"
-            failed_item_ids.update(ctx.item_id for ctx in gemini_queue)
-        else:
-            logger.info(
-                "Querying Gemini (%s) for %d track(s) (%d backfill, %d unresolved)",
-                model,
-                len(gemini_queue),
-                len(needs_gemini_auto),
-                len(unresolved),
-            )
-            if phase_cb:
-                phase_cb(
-                    "gemini_start",
-                    {
-                        "count": len(gemini_queue),
-                        "backfill_count": len(needs_gemini_auto),
-                        "unresolved_count": len(unresolved),
-                        "model": model,
-                    },
-                )
-            max_consec = gemini_breaker.threshold if gemini_breaker is not None else None
-            outcome = resolve_batches(
-                [_build_gemini_input(ctx) for ctx in gemini_queue],
-                api_key=api_key,
-                model=model,
-                chunk_size=gemini_chunk_size,
-                session=gemini_session,
-                max_consecutive_errors=max_consec,
-            )
-            gemini_results = outcome.results
-            failed_item_ids = outcome.failed_item_ids
-            for msg in outcome.errors:
-                logger.error("Gemini batch enrichment error: %s", msg)
-            if outcome.errors:
-                batch_error_summary = f"Gemini: {outcome.errors[-1]}"
-            if outcome.circuit_open and gemini_breaker is not None:
-                gemini_breaker.trip(outcome.errors[-1] if outcome.errors else "Gemini batch failed")
-            matches = sum(1 for r in gemini_results.values() if r.match_status == "match")
-            not_found = len(gemini_results) - matches
-            logger.info(
-                "Gemini batch finished: %d match(es), %d not_found, %d failed%s",
-                matches,
-                not_found,
-                len(failed_item_ids),
-                " (circuit breaker open)" if outcome.circuit_open else "",
-            )
-            if phase_cb:
-                phase_cb(
-                    "gemini_done",
-                    {
-                        "count": len(gemini_queue),
-                        "matches": matches,
-                        "not_found": not_found,
-                        "failed": len(failed_item_ids),
-                        "circuit_open": outcome.circuit_open,
-                    },
-                )
-
-    for ctx in needs_gemini_auto:
-        tid = ctx.track["id"]
-        gem_result = gemini_results.get(ctx.item_id)
-        if gem_result is not None and gem_result.match_status == "match":
-            assert ctx.best is not None
-            _apply_gemini_metadata_to_acoustid_candidate(
-                ctx.best,
-                gem_result,
-                model,
-                existing_album=ctx.raw_album,
-                existing_year=ctx.raw_year,
-                existing_genres=ctx.yt_genres + ctx.existing_genres,
-            )
-        elif gem_result is None:
-            logger.warning(
-                "Gemini returned no usable metadata backfill for AcoustID track #%s; keeping AcoustID tags",
-                tid,
-            )
-        status = _finalize_auto(db, ctx, session=session)
-        statuses[tid] = status
-        if progress_cb:
-            progress_cb(ctx, status)
-
-    for ctx in unresolved:
-        tid = ctx.track["id"]
-        gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
-        gem_error: Optional[str] = None
-        if gemini_enabled:
-            if gem_result is None:
-                if ctx.item_id in failed_item_ids and batch_error_summary:
-                    gem_error = batch_error_summary
+    try:
+        for ctx in contexts:
+            if ctx.best_score >= ctx.auto_threshold:
+                if gemini_enabled and _is_unenriched_acoustid_best(ctx):
+                    needs_gemini_auto.append(ctx)
                 else:
-                    gem_error = "Gemini returned no usable result"
+                    status = _finalize_auto(db, ctx, session=active_session)
+                    statuses[ctx.track["id"]] = status
+                    if progress_cb:
+                        progress_cb(ctx, status)
+            else:
+                unresolved.append(ctx)
+
+        gemini_queue = needs_gemini_auto + unresolved
+        if not gemini_queue:
+            return statuses
+
+        gemini_results: dict[str, GeminiMatchResult] = {}
+        failed_item_ids: set[str] = set()
+        batch_error_summary: Optional[str] = None
+
+        if gemini_enabled:
+            if gemini_breaker is not None and gemini_breaker.is_open:
+                reason = gemini_breaker.last_error or "circuit breaker open"
+                batch_error_summary = f"Gemini skipped (circuit breaker open: {reason})"
+                failed_item_ids.update(ctx.item_id for ctx in gemini_queue)
+            else:
+                logger.info(
+                    "Querying Gemini (%s) for %d track(s) (%d backfill, %d unresolved)",
+                    model,
+                    len(gemini_queue),
+                    len(needs_gemini_auto),
+                    len(unresolved),
+                )
+                if phase_cb:
+                    phase_cb(
+                        "gemini_start",
+                        {
+                            "count": len(gemini_queue),
+                            "backfill_count": len(needs_gemini_auto),
+                            "unresolved_count": len(unresolved),
+                            "model": model,
+                        },
+                    )
+                max_consec = gemini_breaker.threshold if gemini_breaker is not None else None
+                outcome = resolve_batches(
+                    [_build_gemini_input(ctx) for ctx in gemini_queue],
+                    api_key=api_key,
+                    model=model,
+                    chunk_size=gemini_chunk_size,
+                    session=gemini_session,
+                    max_consecutive_errors=max_consec,
+                )
+                gemini_results = outcome.results
+                failed_item_ids = outcome.failed_item_ids
+                for msg in outcome.errors:
+                    logger.error("Gemini batch enrichment error: %s", msg)
+                if outcome.errors:
+                    batch_error_summary = f"Gemini: {outcome.errors[-1]}"
+                if outcome.circuit_open and gemini_breaker is not None:
+                    gemini_breaker.trip(outcome.errors[-1] if outcome.errors else "Gemini batch failed")
+                matches = sum(1 for r in gemini_results.values() if r.match_status == "match")
+                not_found = len(gemini_results) - matches
+                logger.info(
+                    "Gemini batch finished: %d match(es), %d not_found, %d failed%s",
+                    matches,
+                    not_found,
+                    len(failed_item_ids),
+                    " (circuit breaker open)" if outcome.circuit_open else "",
+                )
+                if phase_cb:
+                    phase_cb(
+                        "gemini_done",
+                        {
+                            "count": len(gemini_queue),
+                            "matches": matches,
+                            "not_found": not_found,
+                            "failed": len(failed_item_ids),
+                            "circuit_open": outcome.circuit_open,
+                        },
+                    )
+
+        for ctx in needs_gemini_auto:
+            tid = ctx.track["id"]
+            gem_result = gemini_results.get(ctx.item_id)
+            if gem_result is not None and gem_result.match_status == "match":
+                assert ctx.best is not None
+                _apply_gemini_metadata_to_acoustid_candidate(
+                    ctx.best,
+                    gem_result,
+                    model,
+                    existing_album=ctx.raw_album,
+                    existing_year=ctx.raw_year,
+                    existing_genres=ctx.yt_genres + ctx.existing_genres,
+                )
+            elif gem_result is None:
                 logger.warning(
-                    "Gemini returned no usable result for track #%s; continuing to next tier",
+                    "Gemini returned no usable metadata backfill for AcoustID track #%s; keeping AcoustID tags",
                     tid,
                 )
-            elif gem_result.match_status != "match" and ctx.provider_errors:
-                gem_error = "Gemini returned not_found"
-        status = _finalize_resolution(
-            db, ctx, gem_result, model, gemini_error=gem_error, session=session
-        )
-        statuses[tid] = status
-        if progress_cb:
-            progress_cb(ctx, status)
+            status = _finalize_auto(db, ctx, session=active_session)
+            statuses[tid] = status
+            if progress_cb:
+                progress_cb(ctx, status)
+
+        for ctx in unresolved:
+            tid = ctx.track["id"]
+            gem_result = gemini_results.get(ctx.item_id) if gemini_enabled else None
+            gem_error: Optional[str] = None
+            if gemini_enabled:
+                if gem_result is None:
+                    if ctx.item_id in failed_item_ids and batch_error_summary:
+                        gem_error = batch_error_summary
+                    else:
+                        gem_error = "Gemini returned no usable result"
+                    logger.warning(
+                        "Gemini returned no usable result for track #%s; continuing to next tier",
+                        tid,
+                    )
+                elif gem_result.match_status != "match" and ctx.provider_errors:
+                    gem_error = "Gemini returned not_found"
+            status = _finalize_resolution(
+                db, ctx, gem_result, model, gemini_error=gem_error, session=active_session
+            )
+            statuses[tid] = status
+            if progress_cb:
+                progress_cb(ctx, status)
+    finally:
+        if owned_session is not None:
+            owned_session.close()
 
     return statuses
 
@@ -1996,6 +2095,11 @@ def enrich_tracks_batch(
 
     run_started = time.monotonic()
     setup_error = False
+    owned_session: Optional[requests.Session] = None
+    active_session = session
+    if active_session is None and not offline:
+        owned_session = requests.Session()
+        active_session = owned_session
 
     try:
         for chunk_idx, start in enumerate(range(0, len(tracks), chunk_size), start=1):
@@ -2029,7 +2133,7 @@ def enrich_tracks_batch(
                         track,
                         yt_meta=yt_meta_map.get(tid),
                         fetch_yt_if_missing=fetch_yt_if_missing,
-                        session=session,
+                        session=active_session,
                         mb_breaker=mb_breaker,
                         acoustid_breaker=acoustid_breaker,
                         offline=offline,
@@ -2072,7 +2176,7 @@ def enrich_tracks_batch(
                         gemini_session=gemini_session,
                         gemini_chunk_size=gemini_chunk_size,
                         gemini_breaker=gemini_breaker,
-                        session=session,
+                        session=active_session,
                         offline=offline,
                         progress_cb=_cb,
                         phase_cb=phase_cb,
@@ -2096,6 +2200,8 @@ def enrich_tracks_batch(
                     },
                 )
     finally:
+        if owned_session is not None:
+            owned_session.close()
         if not setup_error:
             total_elapsed = time.monotonic() - run_started
             breakers_tripped = {
@@ -2126,3 +2232,237 @@ def enrich_tracks_batch(
                 )
 
     return statuses
+
+
+def _updated_cover_provenance(
+    track: dict[str, Any], mp3_info: dict[str, Any], cover_source: str
+) -> dict[str, Any]:
+    """Update cover field/providers in a track's provenance without altering text-field attribution."""
+    existing = track.get("enrichment_provenance")
+    if isinstance(existing, dict) and isinstance(existing.get("fields"), dict):
+        fields = dict(existing["fields"])
+        match_source = existing.get("match") or track.get("enrichment_source") or "existing_tags"
+        extra_providers = [p for p in (existing.get("providers") or []) if p]
+        gemini_model = existing.get("gemini_model")
+    else:
+        match_source = track.get("enrichment_source") or (
+            "youtube" if track.get("source") == "youtube" else "existing_tags"
+        )
+        default_src = "youtube" if track.get("source") == "youtube" else "existing_tags"
+        fields = {
+            "title": default_src if (track.get("title") or mp3_info.get("title")) else None,
+            "artist": default_src if (track.get("artist") or mp3_info.get("artist")) else None,
+            "album": default_src if (track.get("album") or mp3_info.get("album")) else None,
+            "year": default_src if (track.get("release_year") or mp3_info.get("release_year")) else None,
+            "genres": [default_src] if (track.get("genres") or mp3_info.get("genres")) else [],
+            "cover": None,
+        }
+        extra_providers = []
+        gemini_model = None
+    fields["cover"] = cover_source
+    return build_provenance(
+        str(match_source),
+        fields,
+        extra_providers=extra_providers,
+        gemini_model=gemini_model,
+    )
+
+
+def backfill_missing_cover_art(
+    db: LibraryDB,
+    tracks: list[dict[str, Any]],
+    *,
+    use_musicbrainz: bool = True,
+    session: Optional[requests.Session] = None,
+    progress_cb: Optional[Callable[[dict[str, Any], str], None]] = None,
+    phase_cb: Optional[Callable[[str, dict[str, Any]], None]] = None,
+) -> dict[int, str]:
+    """Embed missing APIC cover art onto existing MP3s without altering text tags or lock state.
+
+    Checks MusicBrainz Cover Art Archive (accepted candidate first, else high-confidence MB
+    search when *use_musicbrainz* is True and the breaker is closed), then falls back to
+    the stored ``raw_yt_thumbnail`` or ``i.ytimg.com`` URLs from ``youtube_id``.
+    Returns ``{track_id: outcome}`` where outcome is one of ``'musicbrainz'``, ``'youtube'``,
+    ``'existing_tags'``, ``'none'``, or ``'error'``.
+    """
+    outcomes: dict[int, str] = {}
+    cover_counts: dict[str, int] = {}
+    mb_breaker = _CircuitBreaker("MusicBrainz", MB_CIRCUIT_BREAKER_THRESHOLD)
+    auto_threshold = db.get_float_setting("confidence_auto", 0.88)
+    dur_tol = db.get_float_setting("duration_tolerance_sec", DEFAULT_DURATION_TOLERANCE_SEC)
+    raw_mb_attempts = db.get_setting("musicbrainz_attempts")
+    mb_attempts = int(raw_mb_attempts) if raw_mb_attempts is not None else DEFAULT_MUSICBRAINZ_ATTEMPTS
+
+    run_started = time.monotonic()
+    logger.info(
+        "Starting cover art backfill for %d track(s) (musicbrainz=%s)",
+        len(tracks),
+        use_musicbrainz,
+    )
+    if phase_cb:
+        phase_cb(
+            "backfill_start",
+            {"total": len(tracks), "musicbrainz_enabled": use_musicbrainz},
+        )
+
+    owned_session: Optional[requests.Session] = None
+    active_session = session
+    if active_session is None:
+        owned_session = requests.Session()
+        active_session = owned_session
+
+    try:
+        for track in tracks:
+            tid = track["id"]
+            rel_path = track.get("file_path")
+            if not rel_path:
+                outcomes[tid] = "none"
+                cover_counts["none"] = cover_counts.get("none", 0) + 1
+                if progress_cb:
+                    progress_cb(track, "none")
+                continue
+            mp3_path = db.library_path / rel_path
+            if not mp3_path.exists():
+                outcomes[tid] = "none"
+                cover_counts["none"] = cover_counts.get("none", 0) + 1
+                if progress_cb:
+                    progress_cb(track, "none")
+                continue
+
+            try:
+                mp3_info = read_mp3_info(mp3_path)
+                if mp3_info.get("has_art"):
+                    outcomes[tid] = "existing_tags"
+                    cover_counts["existing_tags"] = cover_counts.get("existing_tags", 0) + 1
+                    if progress_cb:
+                        progress_cb(track, "existing_tags")
+                    continue
+
+                catalog_cover_url: Optional[str] = None
+                fallback_catalog_cover_url: Optional[str] = None
+                if use_musicbrainz:
+                    accepted = db.get_latest_accepted_candidate(tid)
+                    if accepted:
+                        catalog_cover_url = accepted.get("cover_art_url")
+                        fallback_catalog_cover_url = _fallback_catalog_cover_url(accepted)
+
+                    if not catalog_cover_url and not fallback_catalog_cover_url and not mb_breaker.is_open:
+                        raw_title = (
+                            track.get("title")
+                            or mp3_info.get("title")
+                            or track.get("raw_yt_title")
+                            or strip_legacy_prefix(mp3_path.stem)
+                        )
+                        raw_artist = track.get("artist") or mp3_info.get("artist")
+                        parsed = clean_artist_and_title(raw_title, known_artist=raw_artist)
+                        if parsed.title:
+                            dur = track.get("duration_sec") or mp3_info.get("duration_sec")
+                            try:
+                                cands = search_musicbrainz(
+                                    parsed.title,
+                                    parsed.artists,
+                                    dur,
+                                    duration_tolerance=dur_tol,
+                                    max_attempts=mb_attempts,
+                                    session=active_session,
+                                )
+                                mb_breaker.record_success()
+                            except Exception as exc:
+                                msg = str(exc)
+                                logger.warning(
+                                    "MusicBrainz cover lookup failed for track #%s ('%s'): %s",
+                                    tid,
+                                    parsed.title,
+                                    msg,
+                                )
+                                if mb_breaker.record_failure(msg):
+                                    logger.warning(
+                                        "MusicBrainz circuit breaker opened after %d consecutive failures; "
+                                        "falling back to YouTube thumbnails for remaining tracks",
+                                        mb_breaker.threshold,
+                                    )
+                                cands = []
+                            for cand in cands:
+                                if cand["score"] < auto_threshold:
+                                    break
+                                cand_cov = cand.get("cover_art_url")
+                                cand_fb = _fallback_catalog_cover_url(cand)
+                                if cand_cov or cand_fb:
+                                    catalog_cover_url = cand_cov
+                                    fallback_catalog_cover_url = cand_fb
+                                    break
+
+                cover_bytes, cover_source, resolved_url = _resolve_cover_art_details(
+                    mp3_info,
+                    catalog_cover_url,
+                    track.get("raw_yt_thumbnail"),
+                    fallback_catalog_cover_url=fallback_catalog_cover_url,
+                    youtube_id=track.get("youtube_id"),
+                    session=active_session,
+                )
+
+                if cover_bytes and cover_source in ("musicbrainz", "youtube"):
+                    write_mp3_tags(mp3_path, cover_bytes=cover_bytes)
+                    updates: dict[str, Any] = {
+                        "enrichment_provenance": _updated_cover_provenance(
+                            track, mp3_info, cover_source
+                        )
+                    }
+                    if (
+                        cover_source == "youtube"
+                        and resolved_url
+                        and not track.get("raw_yt_thumbnail")
+                    ):
+                        updates["raw_yt_thumbnail"] = resolved_url
+                    with db.transaction():
+                        db.update_track(tid, **updates)
+                    logger.info(
+                        "Track #%s cover_backfill (%s): %s",
+                        tid,
+                        cover_source,
+                        mp3_path.name,
+                    )
+                    outcomes[tid] = cover_source
+                    cover_counts[cover_source] = cover_counts.get(cover_source, 0) + 1
+                else:
+                    outcomes[tid] = "none"
+                    cover_counts["none"] = cover_counts.get("none", 0) + 1
+
+                if progress_cb:
+                    progress_cb(track, outcomes[tid])
+            except Exception as exc:
+                logger.warning("Cover art backfill failed for track #%s: %s", tid, exc)
+                outcomes[tid] = "error"
+                cover_counts["error"] = cover_counts.get("error", 0) + 1
+                err_payload = dict(track)
+                err_payload["_enrichment"] = {"reasons": [str(exc)]}
+                if progress_cb:
+                    progress_cb(err_payload, "error")
+    finally:
+        if owned_session is not None:
+            owned_session.close()
+        total_elapsed = time.monotonic() - run_started
+        breakers_tripped = (
+            {mb_breaker.name: mb_breaker.last_error or "circuit breaker open"}
+            if mb_breaker.is_open
+            else {}
+        )
+        logger.info(
+            "Cover art backfill finished in %.1fs: covers=%s breakers=%s",
+            total_elapsed,
+            cover_counts,
+            list(breakers_tripped.keys()) or "none",
+        )
+        if phase_cb:
+            phase_cb(
+                "backfill_done",
+                {
+                    "total": len(tracks),
+                    "processed": len(outcomes),
+                    "cover_counts": cover_counts,
+                    "breakers_tripped": breakers_tripped,
+                    "elapsed_sec": total_elapsed,
+                },
+            )
+
+    return outcomes

@@ -780,6 +780,32 @@ class LibraryDB:
                 ),
             )
 
+    @staticmethod
+    def _candidate_row_to_dict(candidate: sqlite3.Row) -> dict[str, Any]:
+        candidate_dict = dict(candidate)
+        candidate_dict["candidate_genres"] = json.loads(
+            candidate_dict["candidate_genres"]
+        )
+        raw_breakdown = candidate_dict.get("score_breakdown_json")
+        try:
+            parsed_breakdown = json.loads(raw_breakdown) if raw_breakdown else {}
+        except (TypeError, ValueError):
+            parsed_breakdown = {}
+        candidate_dict["score_breakdown"] = (
+            parsed_breakdown if isinstance(parsed_breakdown, dict) else {}
+        )
+        return candidate_dict
+
+    def get_latest_accepted_candidate(self, track_id: int) -> Optional[dict[str, Any]]:
+        """Return the most recently accepted enrichment candidate for *track_id*, if any."""
+        row = self.conn.execute(
+            "SELECT * FROM enrichment_candidates "
+            "WHERE track_id = ? AND status = 'accepted' "
+            "ORDER BY id DESC LIMIT 1",
+            (track_id,),
+        ).fetchone()
+        return self._candidate_row_to_dict(row) if row is not None else None
+
     def get_pending_reviews(self) -> list[dict[str, Any]]:
         """Return tracks in pending_review along with their pending candidate list."""
         tracks = self.list_tracks(
@@ -793,21 +819,7 @@ class LibraryDB:
                 "ORDER BY score DESC, id ASC",
                 (track["id"],),
             ).fetchall()
-            track["candidates"] = []
-            for candidate in cands:
-                candidate_dict = dict(candidate)
-                candidate_dict["candidate_genres"] = json.loads(
-                    candidate_dict["candidate_genres"]
-                )
-                raw_breakdown = candidate_dict.get("score_breakdown_json")
-                try:
-                    parsed_breakdown = json.loads(raw_breakdown) if raw_breakdown else {}
-                except (TypeError, ValueError):
-                    parsed_breakdown = {}
-                candidate_dict["score_breakdown"] = (
-                    parsed_breakdown if isinstance(parsed_breakdown, dict) else {}
-                )
-                track["candidates"].append(candidate_dict)
+            track["candidates"] = [self._candidate_row_to_dict(c) for c in cands]
             results.append(track)
         return results
 

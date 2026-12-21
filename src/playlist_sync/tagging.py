@@ -72,11 +72,44 @@ def read_mp3_info(filepath: Path) -> dict[str, Any]:
     return info
 
 
+def _trim_letterbox_bars(rgb: Image.Image) -> Image.Image:
+    """Strip symmetric near-black top/bottom letterbox bars from 4:3 thumbnails (e.g. YouTube hqdefault)."""
+    w, h = rgb.size
+    if h < 40 or w <= h or (w / h) >= 1.6:
+        return rgb
+
+    step = max(1, w // 32)
+    xs = range(0, w, step)
+
+    def _is_black_row(y: int) -> bool:
+        return all(max(rgb.getpixel((x, y))) <= 18 for x in xs)
+
+    top_bar = 0
+    while top_bar < h // 2 and _is_black_row(top_bar):
+        top_bar += 1
+
+    bot_bar = 0
+    while bot_bar < h // 2 and _is_black_row(h - 1 - bot_bar):
+        bot_bar += 1
+
+    min_bar = max(4, int(h * 0.08))
+    max_asym = max(4, int(h * 0.04))
+    new_h = h - top_bar - bot_bar
+    if (
+        top_bar >= min_bar
+        and bot_bar >= min_bar
+        and abs(top_bar - bot_bar) <= max_asym
+        and new_h >= int(h * 0.50)
+    ):
+        return rgb.crop((0, top_bar, w, h - bot_bar))
+    return rgb
+
+
 def crop_thumbnail_square(image_bytes: bytes, max_size: int = 800) -> Optional[bytes]:
-    """Center-crop an image (e.g., 16:9 YouTube thumbnail) to a 1:1 square JPEG."""
+    """Center-crop an image (e.g., 16:9 or letterboxed 4:3 YouTube thumbnail) to a 1:1 square JPEG."""
     try:
         with Image.open(BytesIO(image_bytes)) as img:
-            rgb = img.convert("RGB")
+            rgb = _trim_letterbox_bars(img.convert("RGB"))
             w, h = rgb.size
             side = min(w, h)
             left = (w - side) // 2
